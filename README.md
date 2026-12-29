@@ -13,19 +13,23 @@
 
 ## Подключение
 
+Нужен Python 3.12 или новее: на 3.12 работает roll.
+
 Пакет не публикуется в PyPI, его ставят из git по тегу релиза:
 
 ```toml
 # pyproject.toml приложения (Poetry)
 [tool.poetry.dependencies]
-hub-kit = { git = "https://github.com/katrinio/hub-kit.git", tag = "v1.0.0", extras = ["telegram"] }
+hub-kit = { git = "https://github.com/katrinio/hub-kit.git", tag = "v1.0.1", extras = ["telegram"] }
 ```
 
-```bash
-pip install "hub-kit[telegram] @ git+https://github.com/katrinio/hub-kit.git@v1.0.0"
+```toml
+# pyproject.toml приложения (PEP 621)
+dependencies = ["hub-kit[telegram] @ https://github.com/katrinio/hub-kit/archive/refs/tags/v1.0.1.tar.gz"]
 ```
 
-Репозиторий публичный, поэтому сборке Docker не нужны ключи.
+Архив тега ставится без `git`, поэтому подходит для образов `python:*-slim`.
+Репозиторий публичный, так что ключи сборке Docker не нужны.
 
 ## Вход через Telegram
 
