@@ -11,6 +11,7 @@
 |---|---|---|
 | `hub_kit.auth.telegram` | `telegram` | Вход через Telegram: OpenID Connect с PKCE и проверкой ID token |
 | `hub_kit.auth.google` | `google` | Вход через Google: OAuth с PKCE, возвращает ID, имя и подтверждённую почту |
+| `hub_kit.admin` | `admin` | Админский API для cockpit: режим регистрации, приглашения, пользователи |
 
 ## Подключение
 
@@ -76,6 +77,28 @@ sub, name, email = await google.async_identity(client_id, client_secret, redirec
 
 - `httpx.HTTPError`: Google недоступен или отклонил code;
 - `google.GoogleIdentityError`: в ответе нет нужных данных.
+
+## Админский API
+
+Адреса и формат ответов: это договор с cockpit, он одинаковый у всех сервисов. Сервис передаёт свои
+функции для работы с базой, обычные или `async`.
+
+```python
+from hub_kit import admin
+
+backend = admin.Backend(
+    registration=...,  # -> "open" | "invite" | "closed"
+    set_registration=...,  # (режим)
+    issue_invitation=...,  # -> (код, срок действия)
+    users=...,  # -> список admin.User
+    approve=...,  # (id из адреса) -> admin.User или None, если такого нет
+    disable=...,
+    enable=...,
+)
+app.include_router(admin.create_router(token, backend, "https://app.example"))
+```
+
+Без токена все адреса отвечают 404. `/admin-api/` нужно закрыть от интернета в nginx.
 
 ## Что остаётся в приложениях
 
