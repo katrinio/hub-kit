@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
+google = ["httpx>=0.28,<1"]
 telegram = ["httpx>=0.28,<1", "pyjwt[crypto]>=2.10,<3"]
 
 [tool.poetry]

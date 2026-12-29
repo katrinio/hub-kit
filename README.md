@@ -10,6 +10,7 @@
 | Модуль | Extra | Что делает |
 |---|---|---|
 | `hub_kit.auth.telegram` | `telegram` | Вход через Telegram: OpenID Connect с PKCE и проверкой ID token |
+| `hub_kit.auth.google` | `google` | Вход через Google: OAuth с PKCE, возвращает ID, имя и подтверждённую почту |
 
 ## Подключение
 
@@ -55,7 +56,30 @@ telegram_id = claims["id"]  # всегда int
 - `jwt.PyJWTError`: неверная подпись, `aud`, `iss` или срок действия токена;
 - `telegram.TelegramIdentityError`: всё остальное (нет ключа, неверный `nonce`, неверный ID пользователя).
 
-Сессии, CSRF, пользователи и инвайты остаются в приложениях.
+## Вход через Google
+
+```python
+from hub_kit.auth import google
+
+# /auth/google: сохранить случайные state и verifier в короткоживущую httponly-cookie
+redirect_to(google.authorization_url(client_id, redirect_uri, state, verifier))
+
+# /auth/google/callback?state=...&code=...
+# сначала сравнить state из запроса и из cookie через hmac.compare_digest
+sub, name, email = await google.async_identity(client_id, client_secret, redirect_uri, code, verifier)
+```
+
+Пользователя узнавать по `sub`: имя и почта могут измениться. `name` и `email` могут быть `None`,
+`email` заполнен, только если Google его подтвердил.
+
+Ошибки:
+
+- `httpx.HTTPError`: Google недоступен или отклонил code;
+- `google.GoogleIdentityError`: в ответе нет нужных данных.
+
+## Что остаётся в приложениях
+
+Сессии, CSRF, пользователи и инвайты.
 
 ## Разработка
 
