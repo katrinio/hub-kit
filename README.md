@@ -1,91 +1,65 @@
-# python project template
+# hub-kit
 
-A starting point for small Python projects.
+Общие детали для приложений The Hub: Postbox, roll, cockpit и тех, что появятся.
 
----
+Код, который уже живёт в нескольких приложениях в виде копий, переезжает сюда.
+Каждая тяжёлая часть ставится отдельным extra, поэтому приложение тянет только то, чем пользуется.
 
-## What is included
+## Модули
 
-- `src/` and `tests/` layout, ready for a package
-- Poetry for dependency management
-- Ruff for linting and formatting
-- Mypy in strict mode
-- Pytest with coverage
-- Pre-commit hooks that run the same checks as CI
-- GitHub Actions for code style and tests
-- `.editorconfig` for consistent formatting across editors
-- Issue and PR templates
-- Semantic version releases from conventional commits
+| Модуль | Extra | Что делает |
+|---|---|---|
+| `hub_kit.auth.telegram` | `telegram` | Вход через Telegram: OpenID Connect с PKCE и проверкой ID token |
 
----
+## Подключение
 
-## Tooling
+Пакет не публикуется в PyPI, его ставят из git по тегу релиза:
 
-- Python 3.14, Poetry
-- Ruff, Mypy, Pytest
+```toml
+# pyproject.toml приложения (Poetry)
+[tool.poetry.dependencies]
+hub-kit = { git = "https://github.com/katrinio/hub-kit.git", tag = "v1.0.0", extras = ["telegram"] }
+```
 
----
+```bash
+pip install "hub-kit[telegram] @ git+https://github.com/katrinio/hub-kit.git@v1.0.0"
+```
 
-## Use this template
+Репозиторий публичный, поэтому сборке Docker не нужны ключи.
 
-1. Click **Use this template** on GitHub (or `git clone` and re-init).
-2. Rename the package in `pyproject.toml` (`[tool.poetry] name` and `packages`).
-3. Replace this README with one for your actual project.
-4. Update `LICENSE` copyright year/name if needed.
+## Вход через Telegram
 
-## Quick start
+```python
+from hub_kit.auth import telegram
+
+# /auth/telegram
+state, nonce, verifier = telegram.login_secrets()
+# сохранить f"{state}.{nonce}.{verifier}" в короткоживущую httponly-cookie
+redirect_to(telegram.authorization_url(client_id, redirect_uri, state, nonce, verifier))
+
+# /auth/telegram/callback?state=...&code=...
+# сначала сравнить state из запроса и из cookie через hmac.compare_digest
+claims = await telegram.async_identity(client_id, client_secret, redirect_uri, code, verifier, nonce)
+telegram_id = claims["id"]  # всегда int
+```
+
+Для синхронного кода есть `telegram.identity(...)` с теми же параметрами.
+
+Ошибки:
+
+- `httpx.HTTPError`: Telegram недоступен или отклонил code;
+- `jwt.PyJWTError`: неверная подпись, `aud`, `iss` или срок действия токена;
+- `telegram.TelegramIdentityError`: всё остальное (нет ключа, неверный `nonce`, неверный ID пользователя).
+
+Сессии, CSRF, пользователи и инвайты остаются в приложениях.
+
+## Разработка
 
 ```bash
 poetry install
 poetry run pre-commit install
+poetry run ruff check . && poetry run mypy src && poetry run pytest
 ```
 
-### Virtual environment on macOS
-
-Install Python 3.14 if it is not installed:
-
-```bash
-brew install python@3.14
-```
-
-Point Poetry at it and create the virtual environment:
-
-```bash
-poetry env use 3.14
-poetry install
-```
-
-Activate it in your shell:
-
-```bash
-eval "$(poetry env activate)"
-```
-
-To deactivate:
-
-```bash
-deactivate
-```
-
-`poetry run <command>` works without activating the environment. Use activation only if you want `python` or `pytest` to resolve directly.
-
-## Checks
-
-```bash
-poetry run ruff check .
-poetry run mypy src
-poetry run pytest tests --cov=src
-```
-
-These checks run in CI on every pull request. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Versioning
-
-Every push to `main` runs [semantic-release](https://github.com/semantic-release/semantic-release). It reads commit messages, decides the version bump, and creates a `vX.Y.Z` tag with a draft GitHub release.
-
-| Commit prefix | Bump |
-|---|---|
-| `fix:` | patch |
-| `feat:` | minor |
-| `feat!:` / `BREAKING CHANGE:` in body | major |
-| `docs:`, `test:`, `ci:`, `refactor:` | none |
+Версии выпускает semantic-release при пуше в `main`, по префиксам Conventional Commits:
+`fix:` даёт patch, `feat:` даёт minor, `feat!:` или `BREAKING CHANGE:` даёт major.

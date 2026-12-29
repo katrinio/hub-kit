@@ -2,7 +2,9 @@
 
 ## Project Structure
 
-This repository is a starter template for small Python packages. Put package code in `src/` and tests in `tests/`; both currently contain only package initializers. Keep development notes in `docs/` and images or other documentation assets in `docs/images/`. Project metadata, dependencies, and tool configuration live in `pyproject.toml`. CI workflows are in `.github/workflows/`.
+`hub-kit` is a library of shared building blocks for The Hub applications (Postbox, roll, cockpit). Package code lives in `src/hub_kit/`, grouped by area (`auth/`, ...), one module per provider or concern. Tests are in `tests/`. Project metadata, dependencies, and tool configuration live in `pyproject.toml`. CI workflows in `.github/workflows/` call the reusable workflows from `katrinio/shared-utils`.
+
+Keep the library free of application logic: users, sessions, invitations, and framework routes belong to the apps. A module that needs third-party packages declares them as an optional extra in `[project.optional-dependencies]` and also adds them to the `dev` group so tests can import them. Ship `py.typed` so apps type-check against the package.
 
 ## Setup and Development
 
@@ -13,7 +15,7 @@ poetry install
 poetry run pre-commit install
 ```
 
-Run commands through `poetry run` so local development uses the project environment. This template does not define an application entry point or run command; add one only when the project built from this template needs it.
+Run commands through `poetry run` so local development uses the project environment. This is a library: it has no entry point or run command.
 
 ## Code Style
 

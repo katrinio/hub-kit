@@ -1,15 +1,18 @@
-[tool.poetry]
-name = "python-project-template"
+[project]
+name = "hub-kit"
 version = "0.1.0"
-description = "A starting point for small Python projects."
-authors = ["Katrin Torsunova"]
+description = "Shared building blocks for The Hub applications."
+authors = [{ name = "Katrin Torsunova" }]
 readme = "README.md"
-packages = [
-    { include = "src" },
-]
+license = "MIT"
+requires-python = ">=3.14,<3.15"
+dependencies = []
 
-[tool.poetry.dependencies]
-python = ">=3.14,<3.15"
+[project.optional-dependencies]
+telegram = ["httpx>=0.28,<1", "pyjwt[crypto]>=2.10,<3"]
+
+[tool.poetry]
+packages = [{ include = "hub_kit", from = "src" }]
 
 [build-system]
 requires = ["poetry-core>=1.9.0"]
@@ -80,4 +83,7 @@ dev = [
     "pytest>=9.0.0,<10.0.0",
     "pytest-cov>=7.1.0,<8.0.0",
     "pre-commit>=4.6.0,<5.0.0",
+    # Every optional module is tested, so dev installs all extras' dependencies.
+    "httpx>=0.28,<1",
+    "pyjwt[crypto]>=2.10,<3",
 ]
