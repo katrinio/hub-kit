@@ -78,11 +78,11 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 
 [dependency-groups]
 dev = [
-    "ruff>=0.15.14,<0.16.0",
+    "ruff>=0.15.22,<0.16.0",
     "mypy==1.19.1",
-    "pytest>=9.0.0,<10.0.0",
+    "pytest>=9.2.0,<10.0.0",
     "pytest-cov>=7.1.0,<8.0.0",
-    "pre-commit>=4.6.0,<5.0.0",
+    "pre-commit>=4.7.0,<5.0.0",
     # Every optional module is tested, so dev installs all extras' dependencies.
     "httpx>=0.28,<1",
     "pyjwt[crypto]>=2.10,<3",
