@@ -34,7 +34,12 @@ def as_async(function: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
-def make_app(token: str = "secret", wrap: Callable[..., Any] = lambda f: f, public_url: Any = "https://app") -> FastAPI:
+def make_app(
+    token: str = "secret",
+    wrap: Callable[..., Any] = lambda f: f,
+    public_url: Any = "https://app",
+    **changes: Any,
+) -> FastAPI:
     store = Store()
     backend = admin.Backend(
         registration=wrap(lambda: store.mode),
@@ -46,7 +51,7 @@ def make_app(token: str = "secret", wrap: Callable[..., Any] = lambda f: f, publ
         enable=wrap(lambda user_id: store.change(user_id, disabled_at=None)),
     )
     app = FastAPI()
-    app.include_router(admin.create_router(token, backend, public_url))
+    app.include_router(admin.create_router(token, replace(backend, **changes), public_url))
     return app
 
 
@@ -104,3 +109,15 @@ def test_wrong_requests_are_refused() -> None:
 def test_invitation_link_can_follow_the_request() -> None:
     app = make_app(public_url=lambda request: f"https://{request.headers['host']}")
     assert call(app, "POST", "/invitations").json()["url"] == "https://host.test/invite/code"
+
+
+@pytest.mark.parametrize("wrap", [lambda f: f, as_async], ids=["plain", "async"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_analytics_is_reported_only_by_a_service_that_has_it(wrap: Callable[..., Any], enabled: bool) -> None:
+    assert call(make_app(), "GET", "/settings").json() == {"registration": "invite"}
+    assert call(make_app(), "GET", "/users").json()[0]["analytics"] is None
+
+    users = [replace(ANNA, analytics=status) for status in ("on", "off", "ask", "excluded")]
+    app = make_app(wrap=wrap, users=wrap(lambda: users), analytics_enabled=wrap(lambda: enabled))
+    assert call(app, "GET", "/settings").json() == {"registration": "invite", "analytics_enabled": enabled}
+    assert [user["analytics"] for user in call(app, "GET", "/users").json()] == ["on", "off", "ask", "excluded"]

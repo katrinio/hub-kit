@@ -17,6 +17,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 Mode = Literal["open", "invite", "closed"]
+Analytics = Literal["on", "off", "ask", "excluded"]
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,8 @@ class User:
     created_at: str | None
     approved_at: str | None
     disabled_at: str | None
+    # The answer to the analytics question; ask: not answered yet. None: the service does not report it.
+    analytics: Analytics | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,8 @@ class Backend:
     approve: Callable[[str], User | None | Awaitable[User | None]]
     disable: Callable[[str], User | None | Awaitable[User | None]]
     enable: Callable[[str], User | None | Awaitable[User | None]]
+    # Whether the service collects analytics at all. Without it GET /settings does not mention analytics.
+    analytics_enabled: Callable[[], bool | Awaitable[bool]] | None = None
 
 
 class Registration(BaseModel):
@@ -68,8 +73,11 @@ def create_router(token: str, backend: Backend, public_url: str | Callable[[Requ
     router = APIRouter(prefix="/admin-api", dependencies=[Depends(authorize)], include_in_schema=False)
 
     @router.get("/settings")
-    async def read_settings() -> dict[str, str]:
-        return {"registration": await _run(backend.registration)}
+    async def read_settings() -> dict[str, str | bool]:
+        settings = {"registration": await _run(backend.registration)}
+        if backend.analytics_enabled:
+            settings["analytics_enabled"] = await _run(backend.analytics_enabled)
+        return settings
 
     @router.put("/settings")
     async def write_settings(body: Registration) -> Registration:

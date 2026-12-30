@@ -94,9 +94,15 @@ backend = admin.Backend(
     approve=...,  # (id из адреса) -> admin.User или None, если такого нет
     disable=...,
     enable=...,
+    analytics_enabled=...,  # необязательно: -> bool, собирает ли сервис аналитику вообще
 )
 app.include_router(admin.create_router(token, backend, "https://app.example"))
 ```
+
+Если в сервисе есть аналитика с согласием пользователей, он заполняет `admin.User.analytics`: `on` (согласие),
+`off` (отказ), `ask` (ещё не ответил) или `excluded` (исключён из сбора, что бы он ни ответил). Глобальное состояние
+сбора на это поле не влияет, его отдаёт `analytics_enabled` в `GET /admin-api/settings`. Остальным сервисам ничего
+менять не нужно: поле будет `null`, а в настройках `analytics_enabled` не появится.
 
 Без токена все адреса отвечают 404. `/admin-api/` нужно закрыть от интернета в nginx.
 
