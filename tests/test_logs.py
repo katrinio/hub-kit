@@ -4,18 +4,25 @@ import contextlib
 import io
 import json
 import logging
+import os
+import re
+import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import httpx
 import pytest
 from fastapi import APIRouter, FastAPI
+from websockets.exceptions import InvalidStatus
+from websockets.sync.client import connect
 
 from hub_kit import logs
 
@@ -203,6 +210,103 @@ def test_failed_write_does_not_print_the_record(
     assert capsys.readouterr().err == "Log record from app.module lost: AttributeError\n"
 
 
+# Limits
+
+REQUIRED = {"timestamp", "level", "service", "version", "component", "message"}
+
+
+def size(record: dict[str, Any]) -> int:
+    return len(json.dumps(record, ensure_ascii=False).encode("utf-8", "backslashreplace")) + 1
+
+
+@pytest.mark.parametrize("character", ["a", "ы", "🎞", "\x01", '"', "\udc80"])
+def test_record_size_is_limited_in_bytes(lines: Lines, character: str) -> None:
+    text = character * 20_000
+    token = logs.request_id.set(text)
+    try:
+        raise_error(type(text[:300].replace("\udc80", "x"), (Exception,), {})(text))
+    except Exception:
+        logging.getLogger(text).exception("%s", text, extra={"big": text, "small": 1, "list": [text] * 50})
+    finally:
+        logs.request_id.reset(token)
+    (record,) = lines()
+    assert size(record) <= logs.MAX_RECORD
+    assert record["truncated"] is True
+    assert record.keys() >= REQUIRED | {"request_id", "error_type", "stack", "small"}
+    assert (record["service"], record["level"]) == ("roll", "ERROR")
+    assert record["stack"].startswith("Traceback")
+
+
+def test_only_the_extra_fields_that_do_not_fit_are_dropped(lines: Lines) -> None:
+    log.info("many", extra={"first": 1, "big": ["x" * 7000] * 5, "last": 2, "truncated": "mine"})
+    (record,) = lines()
+    assert (record["message"], record["first"], record["last"]) == ("many", 1, 2)
+    assert (record["truncated"], record["extra_truncated"]) == (True, "mine")
+    assert "big" not in record
+
+
+def test_a_record_within_the_limit_is_whole(lines: Lines) -> None:
+    log.info("fits", extra={"a": "x" * 8000, "b": "y" * 8000})
+    log.info("one more byte does not", extra={"a": "x" * 8000, "b": "y" * 8000, "c": "z" * 300})
+    whole, cut = lines()
+    assert size(whole) <= logs.MAX_RECORD
+    assert "truncated" not in whole
+    assert cut["truncated"] is True
+
+
+def wide_loop() -> list[Any]:
+    loop: list[Any] = []
+    loop.extend([loop] * 50)
+    return loop
+
+
+def deep() -> dict[str, Any]:
+    top: dict[str, Any] = {}
+    inner = top
+    for _ in range(100_000):
+        inner["password"] = "ab"
+        inner["next"] = {}
+        inner = inner["next"]
+    return top
+
+
+class Endless:
+    def __repr__(self) -> str:
+        return repr(self)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [wide_loop, deep, Endless, lambda: range(10**9), lambda: list(range(10**6)), lambda: ["a " * 100_000] * 1000],
+)
+def test_hostile_structures_are_cheap(lines: Lines, make: Callable[[], Any]) -> None:
+    value = make()
+    lines.setup()
+    started = time.perf_counter()
+    log.info("as argument %s", value)
+    log.info("as field", extra={"value": value})
+    assert time.perf_counter() - started < 2
+    records = lines()
+    assert len(records) == 2
+    assert all(size(record) <= logs.MAX_RECORD for record in records)
+    assert "'ab'" not in json.dumps(records)
+    assert '"ab"' not in json.dumps(records)
+
+
+def test_a_failed_format_does_not_reach_the_application(
+    lines: Lines, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines.setup()
+    handler = logging.getLogger().handlers[0]
+    for error in (RecursionError, ValueError, MemoryError):
+        monkeypatch.setattr(handler, "format", lambda _, error=error: raise_error(error(TOKEN)))
+        log.info("private %s", TOKEN)
+    assert lines() == []
+    assert capsys.readouterr().err.splitlines() == [
+        f"Log record from app.module lost: {name}" for name in ("RecursionError", "ValueError", "MemoryError")
+    ]
+
+
 # Masking
 
 
@@ -301,6 +405,7 @@ def test_secrets_of_the_environment(monkeypatch: pytest.MonkeyPatch, lines: Line
 
 
 def test_repeated_setup_writes_once_with_the_last_values(lines: Lines, monkeypatch: pytest.MonkeyPatch) -> None:
+    filters = logging.getLogger("uvicorn.error").filters[:]
     monkeypatch.setenv("LOG_LEVEL", "debug")
     for version in ("1", "2", ""):
         lines.setup(version)
@@ -312,6 +417,7 @@ def test_repeated_setup_writes_once_with_the_last_values(lines: Lines, monkeypat
         ("server", "unknown"),
     ]
     assert len(logging.getLogger().handlers) == 1
+    assert logging.getLogger("uvicorn.error").filters == filters
 
 
 def test_level(monkeypatch: pytest.MonkeyPatch, lines: Lines) -> None:
@@ -484,8 +590,9 @@ def test_other_scopes_pass_through(lines: Lines) -> None:
 
 SERVICE = """
 import logging
+import os
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket
 from hub_kit import logs
 
 logs.setup("roll", "0.9.0")
@@ -498,63 +605,167 @@ async def headers(request, call_next):
 @app.get("/invite/{code}")
 def invite(code: str):
     logging.getLogger("roll").info("Login %s", {"password": "PRIVATE"}, extra={"body": {"token": "PRIVATE"}})
+    return os.getpid()
 
 @app.get("/boom")
 def boom():
     raise RuntimeError("PRIVATE-from-environment")
 
+@app.websocket("/ws/{code}")
+async def ws(socket: WebSocket, code: str):
+    if code == "PRIVATE-refused":
+        return await socket.close()
+    await socket.accept()
+    await socket.send_text("ready")
+    if code == "PRIVATE-boom":
+        raise RuntimeError("PRIVATE-from-environment")
+
 app = logs.RequestLog(app)
 if __name__ == "__main__":
-    uvicorn.run(app, port=0, log_config=None, access_log=False)
+    uvicorn.run(app, port=int(os.environ["PORT"]), log_config=None, access_log=False)
 """
+# As a launcher module does it: the workers import the service again.
+LAUNCHER = """
+import os
+import uvicorn
+from hub_kit import logs
+
+if __name__ == "__main__":
+    logs.setup("roll", "0.9.0")
+    port = int(os.environ["PORT"])
+    uvicorn.run("service:app", port=port, workers=2, log_config=None, access_log=False)
+"""
+SECRET_HEADERS = {"Referer": "PRIVATE", "Cookie": "a=PRIVATE", "Authorization": "PRIVATE"}
+CLI = ["-m", "uvicorn", "service:app", "--port", "{port}"]
 
 
-@pytest.mark.parametrize("command", [["service.py"], ["-m", "uvicorn", "service:app", "--port", "0"]])
-def test_uvicorn_output_is_json_without_secrets(tmp_path: Path, command: list[str]) -> None:
-    (tmp_path / "service.py").write_text(SERVICE)
-    environment = {"PYTHONPATH": str(Path(logs.__file__).parents[1]), "APP_TOKEN": "PRIVATE-from-environment"}
-    with (tmp_path / "err").open("w+") as errors:
-        server = subprocess.Popen(
-            [sys.executable, *command], cwd=tmp_path, env=environment, stdout=subprocess.PIPE, stderr=errors, text=True
-        )
-        watchdog = threading.Timer(30, server.kill)
-        watchdog.start()
+class Server:
+    """A real Uvicorn in its own process group. Its output goes to files, as several processes may write."""
+
+    def __init__(self, folder: Path, command: list[str], **environment: str) -> None:
+        (folder / "service.py").write_text(SERVICE)
+        (folder / "launcher.py").write_text(LAUNCHER)
+        self.out, self.err = folder / "out", folder / "err"
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            self.port = free.getsockname()[1]
+        environment |= {
+            "PYTHONPATH": str(Path(logs.__file__).parents[1]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "APP_TOKEN": "PRIVATE-from-environment",
+            "PORT": str(self.port),
+        }
+        arguments = [part.format(port=self.port) for part in command]
+        with self.out.open("w") as out, self.err.open("w") as err:
+            self.process = subprocess.Popen(
+                [sys.executable, *arguments],
+                cwd=folder,
+                env=environment,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+
+    def __enter__(self) -> "Server":
         try:
-            assert server.stdout
-            output = []
-            for line in server.stdout:
-                output.append(line)
-                if "running on" in line:
-                    break
-            assert output, (tmp_path / "err").read_text()
-            address = json.loads(output[-1])["message"].split()[3]
-            answers = {}
-            for path in ("/invite/PRIVATE?code=PRIVATE", "/boom?state=PRIVATE", "/PRIVATE"):
-                request = urllib.request.Request(
-                    address + path, headers={"Referer": "PRIVATE", "Cookie": "PRIVATE", "Authorization": "PRIVATE"}
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=10) as answer:
-                        answers[answer.status] = answer.headers["x-request-id"]
-                except urllib.error.HTTPError as error:
-                    answers[error.code] = error.headers["x-request-id"]
-                    error.close()
-            server.terminate()
-            output += server.stdout
-        finally:
-            watchdog.cancel()
-            server.kill()
-            server.wait()
-            server.stdout and server.stdout.close()
+            self.wait_for(lambda: self.records("Application startup complete."))
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
 
-    assert (tmp_path / "err").read_text() == ""
-    assert "PRIVATE" not in "".join(output)
-    records = [json.loads(line) for line in output]
+    def __exit__(self, *_: object) -> None:
+        self.process.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.process.wait(10)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+
+    def wait_for(self, ready: Callable[[], Any]) -> Any:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and self.process.poll() is None:
+            if result := ready():
+                return result
+            time.sleep(0.05)
+        pytest.fail(f"The server is not ready.\n{self.out.read_text()}\n{self.err.read_text()}")
+
+    def records(self, message: str = "") -> list[dict[str, Any]]:
+        lines = self.out.read_text().split("\n")[:-1]
+        return [record for record in map(json.loads, lines) if message in record["message"]]
+
+    def get(self, path: str) -> tuple[int, str, str]:
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=SECRET_HEADERS)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                return answer.status, answer.headers["x-request-id"], answer.read().decode()
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, error.headers["x-request-id"], ""
+
+
+@pytest.mark.parametrize(
+    ("command", "plain_parent"),
+    [
+        (["service.py"], False),
+        (CLI, False),
+        (["launcher.py"], False),
+        ([*CLI, "--workers", "2"], True),
+        ([*CLI, "--reload"], True),
+    ],
+    ids=["code", "cli", "code-workers", "cli-workers", "cli-reload"],
+)
+def test_uvicorn_output_is_json_without_secrets(tmp_path: Path, command: list[str], plain_parent: bool) -> None:
+    with Server(tmp_path, command) as server:
+        paths = ("/invite/PRIVATE?code=PRIVATE", "/boom?state=PRIVATE", "/PRIVATE")
+        answers = {status: request_id for status, request_id, _ in map(server.get, paths)}
+
+    # Uvicorn's own parent process never imports the service. It writes plain text about processes to stderr.
+    errors = server.err.read_text()
+    assert bool(errors) is plain_parent
+    assert "PRIVATE" not in server.out.read_text() + errors
+    records = server.records()
     assert {record["service"] for record in records} == {"roll"}
     assert not any("color_message" in record for record in records)
-    finished = {r["status"]: r["request_id"] for r in records if r["message"] == "Request finished"}
+    finished = {record["status"]: record["request_id"] for record in server.records("Request finished")}
     assert finished == answers
     assert finished.keys() == {200, 404, 500}
     (failure,) = (record for record in records if "stack" in record)
     assert failure["stack"].endswith("RuntimeError: ***")
     assert failure["request_id"] == answers[500]
+
+
+def test_logs_after_a_reload(tmp_path: Path) -> None:
+    with Server(tmp_path, [*CLI, "--reload"]) as server:
+        before = server.get("/invite/PRIVATE")[2]
+        service = tmp_path / "service.py"
+        service.write_text(SERVICE.replace('"0.9.0"', '"0.9.1"'))
+        for attempt in range(1, 11):  # a change before the first scan of the files is not noticed
+            os.utime(service, (time.time() + attempt * 5,) * 2)
+            time.sleep(0.6)
+            if "detected changes" in server.err.read_text():
+                break
+        server.wait_for(lambda: [r for r in server.records("startup complete") if r["version"] == "0.9.1"])
+        status, request_id, after = server.get("/invite/PRIVATE")
+    assert status == 200
+    assert before != after
+    assert [r["version"] for r in server.records("Request finished") if r["request_id"] == request_id] == ["0.9.1"]
+    assert "PRIVATE" not in server.out.read_text() + server.err.read_text()
+
+
+@pytest.mark.parametrize("implementation", ["websockets", "websockets-sansio"])
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_websocket_addresses_are_not_logged(tmp_path: Path, implementation: str, level: str) -> None:
+    with Server(tmp_path, [*CLI, "--ws", implementation], LOG_LEVEL=level) as server:
+        address = f"ws://127.0.0.1:{server.port}/ws/PRIVATE"
+        for suffix in ("", "-boom"):
+            with connect(
+                f"{address}{suffix}?token=PRIVATE", additional_headers=SECRET_HEADERS, close_timeout=1
+            ) as client:
+                assert client.recv(10) == "ready"
+        with pytest.raises(InvalidStatus), connect(f"{address}-refused?token=PRIVATE", close_timeout=1):
+            pass
+        server.wait_for(lambda: server.records("Exception in ASGI application"))
+    output = server.out.read_text() + server.err.read_text()
+    assert "PRIVATE" not in output
+    assert not re.search("/ws/", output)

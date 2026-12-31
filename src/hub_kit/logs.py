@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import TracebackType
@@ -28,8 +28,11 @@ request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 MASK = "***"
-MAX_TEXT = 8000
+# Docker splits longer lines into several records.
+MAX_RECORD = 16 * 1024  # bytes, with the newline
+MAX_TEXT = 8000  # characters
 MAX_DEPTH = 6
+MAX_ITEMS = 1000  # in all structures of one record; 100 characters of a text count as one more
 
 _RESERVED = {
     "timestamp",
@@ -41,6 +44,7 @@ _RESERVED = {
     "request_id",
     "error_type",
     "stack",
+    "truncated",
 }
 # color_message: uvicorn repeats its message there with terminal colors.
 _RECORD_FIELDS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "color_message"}
@@ -64,6 +68,40 @@ _PATTERNS = (
     # password=... and 'password': ... in the text of an object or an exception.
     (re.compile(rf"""(?i)((?<![a-z])(?:{_SECRET_NAMES})(?:=|["']\s*:\s*))(?!["']?\*\*\*){_VALUE}"""), rf"\1{MASK}"),
 )
+
+
+def _dump(value: object) -> bytes:
+    # A lone surrogate, as in an undecodable file name, cannot be written as UTF-8: \udc80 is valid JSON.
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _cut(text: str, limit: int) -> str:
+    """At most ``limit`` characters: the start and, longer, the end, where a stack trace has its error."""
+    if len(text) <= limit:
+        return text
+    head = limit // 4
+    return f"{text[:head]}\n...\n{text[head + 5 - limit :]}"
+
+
+def _fit(text: str, size: int) -> str:
+    """At most ``size`` bytes of JSON. One character takes from one to six."""
+    while (actual := len(_dump(text))) > size:
+        text = _cut(text, min(len(text) - 1, len(text) * size // actual))
+    return text
+
+
+class _Budget:
+    """How many more items of structures one record may hold."""
+
+    def __init__(self) -> None:
+        self.left = MAX_ITEMS
+
+    def take(self, items: Iterable[Any]) -> Iterator[Any]:
+        for item in items:
+            self.left -= 1
+            if self.left < 0:
+                return
+            yield item
 
 
 class _Masker:
@@ -92,21 +130,23 @@ class _Masker:
             text = str(value)
         except Exception:
             return f"<unprintable {type(value).__name__}>"
+        # Far more than is kept in the end, so that a huge text does not stop the service.
+        text = _cut(text, 25 * MAX_TEXT)
         if self.secrets:
             text = self.secrets.sub(MASK, text)
         for pattern, replacement in _PATTERNS:
             text = pattern.sub(replacement, text)
         # Cut after masking: half of a secret would not be recognized.
-        return text if len(text) <= MAX_TEXT else f"{text[:2000]}\n...\n{text[-(MAX_TEXT - 2000) :]}"
+        return _cut(text, MAX_TEXT)
 
     @staticmethod
     def _secret(name: object) -> bool:
         return _SECRET_FIELD.fullmatch(_CAMEL.sub("_", str(name)).lower()) is not None
 
-    def field(self, name: object, value: object, depth: int = 0) -> Any:
-        return MASK if self._secret(name) else self.value(value, depth)
+    def field(self, name: object, value: object, budget: _Budget, depth: int = 0) -> Any:
+        return MASK if self._secret(name) else self.value(value, budget, depth)
 
-    def value(self, value: object, depth: int = 0) -> Any:
+    def value(self, value: object, budget: _Budget, depth: int = 0) -> Any:
         """The value as JSON can hold it, without secrets."""
         if value is None or isinstance(value, bool):
             return value
@@ -114,21 +154,22 @@ class _Masker:
             if depth >= MAX_DEPTH:  # also stops a structure that contains itself
                 return "<too deep>"
             try:
-                return self._structure(value, depth + 1)
+                return self._structure(value, budget, depth + 1)
             except Exception:  # such as a dict that another thread is changing
                 return f"<unprintable {type(value).__name__}>"
         text = self.text(value)
+        budget.left -= len(text) // 100  # long texts are the slow ones to mask
         # A number stays a number, unless it is a secret or JSON has no such number.
         if type(value) is int or (type(value) is float and math.isfinite(value)):
             with contextlib.suppress(ValueError):  # Python refuses to print an int of over 4300 digits
                 return value if text == str(value) else text
         return text
 
-    def _structure(self, value: Any, depth: int) -> Any:
+    def _structure(self, value: Any, budget: _Budget, depth: int) -> Any:
         if hasattr(value, "_asdict"):  # a named tuple
             value = value._asdict()
         if isinstance(value, Mapping):
-            return {self.text(key): self.field(key, item, depth) for key, item in value.items()}
+            return {self.text(key): self.field(key, item, budget, depth) for key, item in budget.take(value.items())}
         # A pair with a secret name, as in a list of headers.
         if (
             isinstance(value, tuple)
@@ -137,7 +178,7 @@ class _Masker:
             and self._secret(value[0])
         ):
             return [self.text(value[0]), MASK]
-        return [self.value(item, depth) for item in value]
+        return [self.value(item, budget, depth) for item in budget.take(value)]
 
 
 class JsonFormatter(logging.Formatter):
@@ -146,6 +187,7 @@ class JsonFormatter(logging.Formatter):
         self.service, self.version, self.masker = service, version, masker
 
     def format(self, record: logging.LogRecord) -> str:
+        budget = _Budget()
         created = datetime.fromtimestamp(record.created, UTC)
         entry: dict[str, Any] = {
             "timestamp": created.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -153,7 +195,7 @@ class JsonFormatter(logging.Formatter):
             "service": self.service,
             "version": self.version,
             "component": record.name,
-            "message": self._message(record),
+            "message": self._message(record, budget),
         }
         kind, error, trace = record.exc_info or (None, None, None)
         if current := request_id.get() or getattr(error, _EXCEPTION_ID, None):
@@ -166,35 +208,67 @@ class JsonFormatter(logging.Formatter):
             stack.append(record.stack_info)
         if stack:
             entry["stack"] = self.masker.text("\n".join(stack))
+        extra = {}
         for name, value in vars(record).items():
             if name not in _RECORD_FIELDS:
                 key = f"extra_{name}" if name in _RESERVED else self.masker.text(name)
-                entry[key] = self.masker.field(name, value)
-        text = json.dumps(entry, ensure_ascii=False)
-        # A lone surrogate, as in an undecodable file name, cannot be written as UTF-8: \udc80 is valid JSON.
-        return text.encode("utf-8", "backslashreplace").decode()
+                extra[key] = self.masker.field(name, value, budget)
+        return self._limited(entry, extra, cut=budget.left < 0).decode()
 
-    def _message(self, record: logging.LogRecord) -> str:
+    @staticmethod
+    def _limited(entry: dict[str, Any], extra: dict[str, Any], cut: bool) -> bytes:
+        """At most MAX_RECORD. The required fields and the stack stay, then the extra fields that fit."""
+        mark = {"truncated": True}
+        line = _dump(entry | extra | (mark if cut else {}))
+        if len(line) < MAX_RECORD:
+            return line
+        entry |= mark
+        if len(_dump(entry)) >= MAX_RECORD:
+            limits = {"message": MAX_RECORD // 4, "stack": MAX_RECORD // 2}
+            entry = {k: _fit(v, limits.get(k, 256)) if isinstance(v, str) else v for k, v in entry.items()}
+        left = MAX_RECORD - 1 - len(_dump(entry))
+        for name, value in extra.items():
+            size = len(_dump({name: value}))  # its two braces are the comma and the space
+            if size <= left:
+                entry[name] = value
+                left -= size
+        return _dump(entry)
+
+    def _message(self, record: logging.LogRecord, budget: _Budget) -> str:
         """The text with its arguments. Structures are masked by field name before they become text."""
-        message, args = self._argument(record.msg), record.args
+
+        def safe(value: object) -> object:
+            # Numbers and other objects stay as they are for %d and %.1f.
+            structure = isinstance(value, Mapping | list | tuple | set | frozenset)
+            return self.masker.value(value, budget) if structure else value
+
+        message, args = safe(record.msg), record.args
         if not args:
             return self.masker.text(message)
         try:
-            safe = self.masker.value(args) if isinstance(args, Mapping) else tuple(map(self._argument, args))
-            return self.masker.text(str(message) % safe)
+            return self.masker.text(
+                str(message) % (safe(args) if isinstance(args, Mapping) else tuple(map(safe, args)))
+            )
         except Exception:  # wrong arguments must not lose the record
-            return self.masker.text(f"{self.masker.text(message)} {self.masker.value(args)}")
-
-    def _argument(self, value: object) -> object:
-        # Numbers and other objects stay as they are for %d and %.1f.
-        return self.masker.value(value) if isinstance(value, Mapping | list | tuple | set | frozenset) else value
+            return self.masker.text(f"{self.masker.text(message)} {self.masker.value(args, budget)}")
 
 
 class _StdoutHandler(logging.StreamHandler[Any]):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except RecursionError:  # the standard one lets it out into the application
+            self.handleError(record)
+
     def handleError(self, record: logging.LogRecord) -> None:
         # The standard one prints the message and its arguments to stderr, unmasked.
         with contextlib.suppress(Exception):
             print(f"Log record from {record.name} lost: {type(sys.exception()).__name__}", file=sys.stderr)
+
+
+def _without_address(record: logging.LogRecord) -> bool:
+    """False for the records of uvicorn about a WebSocket connection: they hold its whole URL."""
+    return '"WebSocket %s"' not in str(record.msg)
 
 
 def setup(service: str, version: str) -> None:
@@ -220,6 +294,9 @@ def setup(service: str, version: str) -> None:
         logger.propagate = True
     # It writes whole URLs, with codes and tokens. RequestLog replaces it.
     logging.getLogger("uvicorn.access").disabled = True
+    logging.getLogger("uvicorn.error").addFilter(_without_address)  # a second time changes nothing
+    # At DEBUG the websockets library writes the headers of a connection to this logger.
+    logging.getLogger("uvicorn.error").setLevel(max(level, logging.INFO))
     # HTTP clients write every URL at INFO or DEBUG.
     for client in ("httpx", "httpcore", "urllib3"):
         logging.getLogger(client).setLevel(max(level, logging.WARNING))
