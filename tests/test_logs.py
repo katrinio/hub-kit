@@ -858,14 +858,36 @@ def test_a_lost_task_does_not_show_its_error(safe: Lines) -> None:
         await asyncio.wait([task])
 
     asyncio.run(main())
-    logging.getLogger("asyncio").warning("Executing %s took %.3f seconds", f"<Task {NAME}>", 1.5)
     records = safe()
     assert NAME not in json.dumps(records)
-    messages = [record["message"] for record in records]
-    assert "Task exception was never retrieved" in messages
-    assert "Executing %s took %.3f seconds" in messages
-    assert len(messages) == 3
-    assert [record["error_type"] for record in records if "stack" in record] == ["ValueError"] * 2
+    assert sorted(record["message"] for record in records) == [
+        "Exception in callback",
+        "Task exception was never retrieved",
+    ]
+    assert [record["error_type"] for record in records] == ["ValueError"] * 2
+
+
+@pytest.mark.parametrize(
+    ("message", "arguments", "expected"),
+    [
+        ("Executing %s took %.3f seconds", (NAME, 1.5), "Executing %s took %.3f seconds"),
+        (f"Task was destroyed but it is pending!\ntask: {NAME}", (), "Task was destroyed but it is pending!"),
+        (f"Exception in callback {NAME}(1)\nhandle: {NAME}", (), "Exception in callback"),
+        # No separator helps in these, so nothing of them is shown.
+        (f"Address {NAME} is already in use", (), logs.HIDDEN),
+        (f"Task exception was never retrieved {NAME}", (), logs.HIDDEN),
+        (f"{NAME} exception was never retrieved", (), logs.HIDDEN),
+        ("%r was closed by peer", (NAME,), logs.HIDDEN),
+        (ValueError(NAME), (), logs.HIDDEN),
+        (Broken(), (), logs.HIDDEN),
+    ],
+)
+def test_only_known_messages_of_asyncio_are_shown(
+    safe: Lines, message: object, arguments: tuple[object, ...], expected: str
+) -> None:
+    safe.setup(error_text=logs.safe_error)
+    logging.getLogger("asyncio").error(message, *arguments)
+    assert [record["message"] for record in safe()] == [expected]
 
 
 def test_interrupt_does_not_show_the_errors_before_it(safe: Lines, capsys: pytest.CaptureFixture[str]) -> None:
@@ -879,6 +901,10 @@ class DriverError(Exception):
     def __init__(self, orig: object) -> None:
         super().__init__(NAME)
         self.orig = orig
+
+
+class SystemWithOrig(OSError):
+    orig = NAME  # not an exception, so not the error of a driver
 
 
 def query(sql: str, *values: object) -> sqlite3.Error:
@@ -904,23 +930,79 @@ def query(sql: str, *values: object) -> sqlite3.Error:
         (lambda: urllib.error.URLError(NAME), logs.HIDDEN),
         (
             lambda: query("INSERT INTO users VALUES (1, ?)", NAME),
-            "SQLITE_CONSTRAINT_UNIQUE: UNIQUE constraint failed: users.id",
+            "SQLITE_CONSTRAINT_UNIQUE",
         ),
         (
             lambda: query("INSERT INTO users VALUES (2, NULL)"),
-            "SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: users.name",
+            "SQLITE_CONSTRAINT_NOTNULL",
         ),
         (lambda: query("SELECT json_extract('{}', ?)", NAME), f"SQLITE_ERROR: {logs.HIDDEN}"),
         (lambda: query(f"SELECT 1 '{NAME}' '{NAME}'"), "SQLITE_ERROR: syntax error"),
         (lambda: query(f"SELECT [{NAME}] FROM users"), "SQLITE_ERROR: no such column"),
-        (lambda: sqlite3.IntegrityError(f"UNIQUE constraint failed: users.id = {NAME}"), f"sqlite3: {logs.HIDDEN}"),
+        (lambda: sqlite3.IntegrityError("UNIQUE constraint failed: users.id"), logs.HIDDEN),
         (lambda: DriverError(query(f"SELECT * FROM [{NAME}]")), "SQLITE_ERROR: no such table"),
         (lambda: DriverError(NAME), logs.HIDDEN),
+        (lambda: SystemWithOrig(errno.EIO, NAME), "EIO: Input/output error"),
         (lambda: ValueError(NAME), logs.HIDDEN),
     ],
 )
 def test_safe_error_shows_facts_only(make: Callable[[], BaseException], expected: str) -> None:
     assert logs.safe_error(make()) == expected
+
+
+PERSON = "Ada_Synth"  # as a name in the schema, it looks like any other
+
+
+@pytest.mark.parametrize(
+    ("schema", "sql", "expected"),
+    [
+        (
+            f"CREATE TABLE t (a, CONSTRAINT {PERSON} CHECK (a > 1))",
+            "INSERT INTO t VALUES (1)",
+            "SQLITE_CONSTRAINT_CHECK",
+        ),
+        (
+            f"CREATE TABLE t (a CHECK (a <> '{PERSON}'))",
+            f"INSERT INTO t VALUES ('{PERSON}')",
+            "SQLITE_CONSTRAINT_CHECK",
+        ),
+        (f"CREATE TABLE t ({PERSON} UNIQUE)", "INSERT INTO t VALUES (1), (1)", "SQLITE_CONSTRAINT_UNIQUE"),
+        (f"CREATE TABLE {PERSON} (a NOT NULL)", f"INSERT INTO {PERSON} VALUES (NULL)", "SQLITE_CONSTRAINT_NOTNULL"),
+        (
+            f"CREATE TABLE t (a); CREATE UNIQUE INDEX {PERSON} ON t (lower(a))",
+            "INSERT INTO t VALUES ('b'), ('B')",
+            "SQLITE_CONSTRAINT_UNIQUE",
+        ),
+        (
+            "CREATE TABLE t (a); CREATE TRIGGER r BEFORE INSERT ON t BEGIN "
+            f"SELECT RAISE(ABORT, 'UNIQUE constraint failed: {PERSON}'); END",
+            "INSERT INTO t VALUES (1)",
+            "SQLITE_CONSTRAINT_TRIGGER",
+        ),
+        ("", f"SELECT * FROM {PERSON}", "SQLITE_ERROR: no such table"),
+        ("CREATE TABLE t (a)", f"SELECT {PERSON} FROM t", "SQLITE_ERROR: no such column"),
+        ("CREATE TABLE t (a)", f"INSERT INTO t ({PERSON}) VALUES (1)", "SQLITE_ERROR: has no column named"),
+        (f"CREATE TABLE {PERSON} (a)", f"CREATE TABLE {PERSON} (a)", "SQLITE_ERROR: already exists"),
+        (f"CREATE TABLE t ({PERSON})", f"ALTER TABLE t ADD {PERSON}", "SQLITE_ERROR: duplicate column name"),
+        ("", f"SELECT {PERSON}(1)", f"SQLITE_ERROR: {logs.HIDDEN}"),
+        ("", f"DROP INDEX {PERSON}", "SQLITE_ERROR: no such index"),
+    ],
+)
+def test_names_in_a_schema_are_data_too(schema: str, sql: str, expected: str) -> None:
+    with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(schema)
+        with pytest.raises(sqlite3.Error, match=PERSON) as error:
+            connection.execute(sql)
+    text = logs.safe_error(error.value)
+    assert PERSON not in text
+    assert text.startswith(expected)
+
+
+@pytest.mark.parametrize("name", [PERSON, f"SQLITE_{PERSON}", "connect", None, [PERSON]])
+def test_the_code_of_sqlite_must_be_a_real_one(name: object) -> None:
+    error = sqlite3.OperationalError(PERSON)
+    error.sqlite_errorname = name  # type: ignore[assignment]
+    assert logs.safe_error(error) == logs.HIDDEN
 
 
 # Compatibility
@@ -1110,6 +1192,87 @@ def test_scopes_can_be_nested_and_cancelled(lines: Lines) -> None:
         ("outer", "outer"),
         ("outer", "outer"),
     ]
+
+
+def leave(scope: logs.request_scope, error: Exception) -> None:
+    with contextlib.suppress(type(error)), scope:
+        raise error
+
+
+def test_an_error_keeps_the_id_of_the_scope_where_it_was_raised(lines: Lines) -> None:
+    error = ValueError("x")
+    with contextlib.suppress(ValueError), logs.request_scope("outer"):
+        try:
+            with logs.request_scope("middle"), logs.request_scope("inner"):
+                raise error
+        except ValueError:
+            log.exception("in outer")
+            log.info("something else")
+            raise
+    log.error("after", exc_info=error)
+    assert [(record["message"], record["request_id"]) for record in lines()] == [
+        ("in outer", "inner"),
+        ("something else", "outer"),
+        ("after", "inner"),
+    ]
+
+
+def test_an_error_of_a_task_keeps_its_scope(lines: Lines) -> None:
+    async def work() -> None:
+        with logs.request_scope("inner"):
+            raise ValueError("x")
+
+    async def main() -> None:
+        with logs.request_scope("outer"):
+            await asyncio.create_task(work())
+
+    with pytest.raises(ValueError, match="x") as error:
+        asyncio.run(main())
+    log.error("after", exc_info=error.value)
+    assert lines()[0]["request_id"] == "inner"
+
+
+def test_an_error_raised_again_gets_the_new_id(lines: Lines) -> None:
+    error = ValueError("one object for all")
+    leave(logs.request_scope("tg-1"), error)
+    leave(logs.request_scope("tg-2"), error)
+    log.error("after", exc_info=error)
+    with logs.request_scope("tg-3"):
+        log.error("inside", exc_info=error)
+    assert [record["request_id"] for record in lines()] == ["tg-2", "tg-3"]
+
+
+def test_a_new_error_belongs_to_its_own_scope(lines: Lines) -> None:
+    error = KeyError("y")
+    with contextlib.suppress(KeyError), logs.request_scope("outer"):
+        try:
+            with logs.request_scope("inner"):
+                raise ValueError("x")
+        except ValueError as cause:
+            raise error from cause
+    log.error("after", exc_info=error)
+    assert lines()[0]["request_id"] == "outer"
+
+
+def test_an_id_set_by_hand_wins_as_in_1_4(lines: Lines) -> None:
+    error = ValueError("x")
+    leave(logs.request_scope("tg-1"), error)
+    token = logs.request_id.set("by hand")
+    log.error("inside", exc_info=error)
+    logs.request_id.reset(token)
+    assert lines()[0]["request_id"] == "by hand"
+
+
+def test_a_scope_works_once(lines: Lines) -> None:
+    scope = logs.request_scope("tg-1")
+    with scope:
+        with pytest.raises(RuntimeError, match="works once"), scope:
+            pytest.fail("entered again")
+        log.info("the ID is still there")
+    with pytest.raises(RuntimeError, match="works once"), scope:
+        pytest.fail("entered again")
+    assert logs.request_id.get() is None
+    assert lines()[0]["request_id"] == "tg-1"
 
 
 # The real output of Uvicorn

@@ -59,6 +59,14 @@ _RESERVED = {
 # color_message: uvicorn repeats its message there with terminal colors.
 _RECORD_FIELDS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "color_message"}
 _EXCEPTION_ID = "_hub_kit_request_id"
+_scope: ContextVar[object | None] = ContextVar("_scope", default=None)  # the key of the current request_scope
+
+
+def _mark(error: BaseException | None) -> tuple[str, object | None] | None:
+    """The ID of the scope where the error was raised, and the key of the scope around the last one it has left."""
+    mark = getattr(error, _EXCEPTION_ID, None)
+    return mark if isinstance(mark, tuple) and len(mark) == 2 else None
+
 
 _SECRET_VARIABLE = re.compile(r"TOKEN|SECRET|PASSWORD|KEY|DATABASE_URL")
 _SECRET_NAMES = r"passwords?|passwd|tokens?|secrets?|keys?|cookies?|authorization"
@@ -79,21 +87,38 @@ _PATTERNS = (
     (re.compile(rf"""(?i)((?<![a-z])(?:{_SECRET_NAMES})(?:=|["']\s*:\s*))(?!["']?\*\*\*){_VALUE}"""), rf"\1{MASK}"),
 )
 
-# The engine takes these names from the schema. All other texts of SQLite may quote values.
-_CONSTRAINT = re.compile(r"(?:UNIQUE|NOT NULL|CHECK|FOREIGN KEY) constraint failed(?:: \w+(?:\.\w+)?(?:, \w+\.\w+)*)?")
-_SQLITE = (
-    "no such table",
-    "no such column",
-    "has no column named",
-    "already exists",
-    "syntax error",
-    "database is locked",
-    "unable to open database file",
-    "readonly database",
-    "disk I/O error",
-    "disk is full",
-    "malformed",
+# Names of tables, columns and constraints may hold data too, and a trigger can raise any text. So a text of SQLite is
+# only looked at, and what is shown is one of the phrases in the groups.
+_SQLITE_ERROR = re.compile(
+    r"(no such table|no such column|no such index|duplicate column name): .*"
+    r"|table .* (has no column named) .*"
+    r"|(?:table|index|view|trigger) .* (already exists)"
+    r"|near .*: (syntax error)",
+    re.DOTALL,
 )
+# The first lines of asyncio that are the same every time. Others hold the repr of tasks, callbacks and addresses.
+_CALLBACK = "Exception in callback"
+_ASYNCIO = {
+    "Task exception was never retrieved",
+    "Future exception was never retrieved",
+    "_GatheringFuture exception was never retrieved",
+    "Task was destroyed but it is pending!",
+    "Executing %s took %.3f seconds",
+    "Unhandled exception in event loop",
+    "Unhandled error in exception handler",
+    "Exception in default exception handler",
+    "unhandled exception during asyncio.run() shutdown",
+    "Unhandled exception in client_connected_cb",
+    "Error on transport creation for incoming connection",
+    "socket.accept() out of system resource",
+    "socket.send() raised exception.",
+    "Fatal read error on socket transport",
+    "Fatal write error on socket transport",
+    "Fatal error: protocol.data_received() call failed.",
+    "Fatal error on SSL protocol",
+    "SSL handshake failed",
+    "SSL handshake failed on verifying the certificate",
+}
 
 
 def safe_error(error: BaseException) -> str:
@@ -105,10 +130,13 @@ def safe_error(error: BaseException) -> str:
     if isinstance(original, BaseException):
         error = original
     if isinstance(error, sqlite3.Error):
-        text = str(error)
-        constraint = _CONSTRAINT.fullmatch(text)
-        reason = constraint[0] if constraint else next((known for known in _SQLITE if known in text), HIDDEN)
-        return f"{getattr(error, 'sqlite_errorname', 'sqlite3')}: {reason}"
+        name = getattr(error, "sqlite_errorname", None)
+        if not (isinstance(name, str) and name.startswith("SQLITE_") and hasattr(sqlite3, name)):
+            return HIDDEN
+        if name != "SQLITE_ERROR":  # such as SQLITE_BUSY or SQLITE_CONSTRAINT_UNIQUE
+            return name
+        known = _SQLITE_ERROR.fullmatch(str(error))
+        return f"{name}: {known[known.lastindex or 0] if known else HIDDEN}"
     # These have numbers of their own.
     if isinstance(error, socket.gaierror | socket.herror):
         return "host name not found"
@@ -264,7 +292,11 @@ class JsonFormatter(logging.Formatter):
             "message": self._message(record, budget),
         }
         kind, error, trace = record.exc_info or (None, None, None)
-        if current := request_id.get() or getattr(error, _EXCEPTION_ID, None):
+        current, mark = request_id.get(), _mark(error)
+        # An error that has just left an inner scope belongs to that one.
+        if mark and (not current or (mark[1] is not None and mark[1] is _scope.get())):
+            current = mark[0]
+        if current:
             entry["request_id"] = current
         stack = []
         if kind and error:
@@ -339,8 +371,10 @@ class JsonFormatter(logging.Formatter):
             return self.masker.value(value, budget) if structure or self.masker.replaces(value) else value
 
         if self.masker.error_text and record.name == "asyncio":
-            # The arguments and what follows are the repr of tasks and callbacks, with their errors and values.
-            return self.masker.text(re.split(r"[\n(<]", str(record.msg), maxsplit=1)[0].rstrip())
+            first = record.msg.split("\n", 1)[0] if isinstance(record.msg, str) else ""
+            if first.startswith(f"{_CALLBACK} "):
+                return _CALLBACK
+            return first if first in _ASYNCIO else HIDDEN
         message, args = safe(record.msg), record.args
         if not args:
             return self.masker.text(message)
@@ -450,20 +484,29 @@ def _uncaught_in_thread(args: threading.ExceptHookArgs) -> None:
 class request_scope:
     """``with request_scope("tg-1"):`` one ID for all records inside, also of the tasks started there.
 
-    An exception that leaves it keeps the ID, so a record that is written about it later has the ID too.
+    An exception that leaves it keeps the ID for records that are written about it later. In nested scopes it keeps the
+    ID of the innermost one, where it was raised. Works for one ``with``: a second one raises ``RuntimeError``.
     """
 
     def __init__(self, current: str) -> None:
         self._current = current
+        self._key: object | None = None
 
     def __enter__(self) -> None:
-        self._token = request_id.set(self._current)
+        if self._key is not None:
+            raise RuntimeError("A request_scope works once, make a new one for every with")
+        self._key, self._parent = object(), _scope.get()
+        self._tokens = _scope.set(self._key), request_id.set(self._current)
 
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, trace: object) -> None:
         if isinstance(error, Exception):
             with contextlib.suppress(Exception):  # an exception may forbid new attributes
-                setattr(error, _EXCEPTION_ID, self._current)
-        request_id.reset(self._token)
+                mark = _mark(error)
+                # Only from a scope inside this one: the same exception may have been raised before, for another ID.
+                origin = mark[0] if mark and mark[1] is self._key else self._current
+                setattr(error, _EXCEPTION_ID, (origin, self._parent))
+        _scope.reset(self._tokens[0])
+        request_id.reset(self._tokens[1])
 
 
 Scope = MutableMapping[str, Any]
