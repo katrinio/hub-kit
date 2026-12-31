@@ -5,6 +5,7 @@ Standard library only, so it needs no extra. Call ``setup`` once in the entry po
 """
 
 import contextlib
+import fcntl
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ MASK = "***"
 # Docker splits longer lines into several records.
 MAX_RECORD = 16 * 1024  # bytes, with the newline
 MAX_TEXT = 8000  # characters
+MAX_MASKED = 500_000  # characters; masking a longer text would stop the service for too long
 MAX_DEPTH = 6
 MAX_ITEMS = 1000  # in all structures of one record; 100 characters of a text count as one more
 
@@ -55,7 +57,7 @@ _SECRET_NAMES = r"passwords?|passwd|tokens?|secrets?|keys?|cookies?|authorizatio
 # "code" only as a whole name: status_code and country_code are not secrets.
 _SECRET_FIELD = re.compile(rf"(?:^|.*[^a-z])(?:{_SECRET_NAMES})(?:[^a-z].*|$)|code|invite_code", re.DOTALL)
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-_VALUE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&)}\]]+)"""
+_VALUE = r"""(?:b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\])*'|[^\s,;&)}\]]+)"""
 _PATTERNS = (
     # A Telegram bot token, also inside /bot<token>/.
     (re.compile(r"(?<!\d)\d{6,}:[\w-]{30,}"), MASK),
@@ -120,8 +122,9 @@ class _Masker:
         for value in secrets.values():
             if len(value) < 4:
                 continue
-            # The same secret in a URL, in repr() and in JSON.
-            for form in {value, quote(value, safe=""), repr(value)[1:-1], json.dumps(value)[1:-1]}:
+            raw = os.fsencode(value)  # the environment may hold bytes that are not UTF-8
+            # The same secret in a URL, in repr(), as bytes and in JSON.
+            for form in {value, quote(raw, safe=""), repr(value)[1:-1], repr(raw)[2:-1], json.dumps(value)[1:-1]}:
                 parts.add(re.escape(form) if len(value) >= 8 else rf"(?<!\w){re.escape(form)}(?!\w)")
         self.secrets = re.compile("|".join(sorted(parts, key=len, reverse=True))) if parts else None
 
@@ -130,18 +133,19 @@ class _Masker:
             text = str(value)
         except Exception:
             return f"<unprintable {type(value).__name__}>"
-        # Far more than is kept in the end, so that a huge text does not stop the service.
-        text = _cut(text, 25 * MAX_TEXT)
+        # Nothing may be cut before masking: a part of a secret would not be recognized.
+        if len(text) > MAX_MASKED:
+            return f"<text of {len(text)} characters>"
         if self.secrets:
             text = self.secrets.sub(MASK, text)
         for pattern, replacement in _PATTERNS:
             text = pattern.sub(replacement, text)
-        # Cut after masking: half of a secret would not be recognized.
         return _cut(text, MAX_TEXT)
 
     @staticmethod
     def _secret(name: object) -> bool:
-        return _SECRET_FIELD.fullmatch(_CAMEL.sub("_", str(name)).lower()) is not None
+        text = name.decode("latin-1") if isinstance(name, bytes | bytearray) else str(name)
+        return _SECRET_FIELD.fullmatch(_CAMEL.sub("_", text).lower()) is not None
 
     def field(self, name: object, value: object, budget: _Budget, depth: int = 0) -> Any:
         return MASK if self._secret(name) else self.value(value, budget, depth)
@@ -172,9 +176,9 @@ class _Masker:
             return {self.text(key): self.field(key, item, budget, depth) for key, item in budget.take(value.items())}
         # A pair with a secret name, as in a list of headers.
         if (
-            isinstance(value, tuple)
+            isinstance(value, list | tuple)
             and len(value) == 2
-            and isinstance(value[0], str | bytes)
+            and isinstance(value[0], str | bytes | bytearray)
             and self._secret(value[0])
         ):
             return [self.text(value[0]), MASK]
@@ -256,9 +260,25 @@ class JsonFormatter(logging.Formatter):
 class _StdoutHandler(logging.StreamHandler[Any]):
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            super().emit(record)
-        except RecursionError:  # the standard one lets it out into the application
+            line = self.format(record) + self.terminator
+            with self._alone():
+                self.stream.write(line)
+                self.flush()
+        except Exception:  # the standard one lets RecursionError out into the application
             self.handleError(record)
+
+    @contextlib.contextmanager
+    def _alone(self) -> Iterator[None]:
+        """Uvicorn workers share one pipe, and Linux may mix their lines of over 4 KiB."""
+        locked = False
+        with contextlib.suppress(OSError, ValueError):  # not every stream is a file that can be locked
+            fcntl.lockf(self.stream.fileno(), fcntl.LOCK_EX)
+            locked = True
+        try:
+            yield
+        finally:
+            if locked:
+                fcntl.lockf(self.stream.fileno(), fcntl.LOCK_UN)
 
     def handleError(self, record: logging.LogRecord) -> None:
         # The standard one prints the message and its arguments to stderr, unmasked.
@@ -279,9 +299,8 @@ def setup(service: str, version: str) -> None:
     Secrets are read from the environment here, so call it after the environment is complete.
     """
     name = os.environ.get("LOG_LEVEL", "").strip().upper() or "INFO"
-    if name not in LEVELS:
-        raise ValueError(f"LOG_LEVEL must be one of {', '.join(LEVELS)}.")
-    level = logging.getLevelNamesMapping()[name]
+    valid = name in LEVELS
+    level = logging.getLevelNamesMapping()[name] if valid else logging.INFO
     masker = _Masker(os.environ)
     handler = _StdoutHandler(sys.stdout)
     handler.setFormatter(JsonFormatter(service, version or "unknown", masker))
@@ -302,6 +321,8 @@ def setup(service: str, version: str) -> None:
 
     sys.excepthook = _uncaught
     threading.excepthook = _uncaught_in_thread
+    if not valid:  # without the value: it may be a secret put into the wrong variable
+        log.warning("LOG_LEVEL is not valid, INFO is used", extra={"allowed": LEVELS})
     if masker.too_short:
         log.warning("Secrets are too short to be masked in texts", extra={"variables": masker.too_short})
 

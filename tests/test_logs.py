@@ -331,6 +331,56 @@ def test_secret_fields_are_masked_at_any_depth_and_length(lines: Lines) -> None:
     }
 
 
+@pytest.mark.parametrize("name", ["code", "invite_code", "Set-Cookie", "X-API-Key"])
+@pytest.mark.parametrize("kind", [str, str.encode, lambda name: bytearray(name.encode())])
+def test_secret_names_of_any_type(lines: Lines, name: str, kind: Callable[[str], Any]) -> None:
+    key, value = kind(name), kind("PRIVATE")
+    pairs = [(key, value), [key, value], (kind("status_code"), 200)]
+    fields = {} if isinstance(key, bytearray) else {key: value, "deeper": [{key: value}]}
+    log.info("%s", pairs, extra={"scope": {"headers": pairs}, "fields": fields})
+    (record,) = lines()
+    assert "PRIVATE" not in json.dumps(record)
+    assert record["scope"]["headers"][2][1] == 200
+
+
+def test_secret_as_bytes_and_not_in_utf_8(monkeypatch: pytest.MonkeyPatch, lines: Lines) -> None:
+    monkeypatch.setenv("APP_SECRET", "ключ-секрет-1")
+    monkeypatch.setenv("RAW_SECRET", "abc\udc80defgh")
+    lines.setup()
+    log.info("%s %s", "ключ-секрет-1".encode(), b"abc\x80defgh")
+    log.info("%s", "failed: {b'password': b'a b', b'n': 1}")
+    first, second = lines()
+    assert first["message"] == "b'***' b'***'"
+    assert second["message"] == "failed: {b'password': ***, b'n': 1}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Masking makes the start much shorter, so its last characters are kept too.
+        "?a=" + "x" * 49_000 + " " + "y" * 988 + TOKEN + "z" * 200_000,
+        "https://host/?code=" + TOKEN * 30_000,
+        "{'password': '" + f"{TOKEN} " * 30_000 + "'}",
+        (TOKEN + " ") * 30_000,
+        (TOKEN + " ") * 100_000,
+    ],
+    ids=["shrunk-start", "query", "quoted", "dense", "over-the-limit"],
+)
+def test_no_part_of_a_secret_is_left_where_a_text_is_cut(lines: Lines, text: str) -> None:
+    for shift in range(len(TOKEN)):
+        log.info("%s", " " * shift + text)
+    records = lines()
+    assert len(records) == len(TOKEN)
+    parts = [TOKEN[i : i + 4] for i in range(len(TOKEN) - 3)]
+    assert not [part for part in parts for record in records if part in record["message"]]
+
+
+def test_text_too_long_to_mask(lines: Lines) -> None:
+    log.info("x" * (logs.MAX_MASKED + 1))
+    (record,) = lines()
+    assert record["message"] == f"<text of {logs.MAX_MASKED + 1} characters>"
+
+
 class Login(NamedTuple):
     user: str
     password: str
@@ -432,11 +482,17 @@ def test_level(monkeypatch: pytest.MonkeyPatch, lines: Lines) -> None:
     logging.getLogger("httpx").warning("hidden")
     assert lines() == []
 
-    monkeypatch.setenv("LOG_LEVEL", "loud")
-    with pytest.raises(ValueError, match="LOG_LEVEL must be one of DEBUG"):
-        lines.setup()
-    log.error("the earlier setup still works")
-    assert len(lines()) == 1
+
+def test_invalid_level_is_info_with_a_warning(monkeypatch: pytest.MonkeyPatch, lines: Lines) -> None:
+    monkeypatch.setenv("LOG_LEVEL", "misplaced-private-value")
+    lines.setup()
+    log.debug("hidden")
+    log.info("shown")
+    warning, shown = lines()
+    assert (warning["level"], warning["message"]) == ("WARNING", "LOG_LEVEL is not valid, INFO is used")
+    assert warning["allowed"] == list(logs.LEVELS)
+    assert "misplaced" not in json.dumps(warning).lower()
+    assert shown["message"] == "shown"
 
 
 def test_uncaught_exceptions(lines: Lines) -> None:
@@ -611,6 +667,11 @@ def invite(code: str):
 def boom():
     raise RuntimeError("PRIVATE-from-environment")
 
+@app.get("/large")
+def large():
+    for _ in range(20):
+        logging.getLogger("roll").info("large", extra={"a": "x" * 7900, "b": "y" * 7900})
+
 @app.websocket("/ws/{code}")
 async def ws(socket: WebSocket, code: str):
     if code == "PRIVATE-refused":
@@ -644,7 +705,7 @@ CLI = ["-m", "uvicorn", "service:app", "--port", "{port}"]
 class Server:
     """A real Uvicorn in its own process group. Its output goes to files, as several processes may write."""
 
-    def __init__(self, folder: Path, command: list[str], **environment: str) -> None:
+    def __init__(self, folder: Path, command: list[str], slow_pipe: bool = False, **environment: str) -> None:
         (folder / "service.py").write_text(SERVICE)
         (folder / "launcher.py").write_text(LAUNCHER)
         self.out, self.err = folder / "out", folder / "err"
@@ -658,7 +719,8 @@ class Server:
             "PORT": str(self.port),
         }
         arguments = [part.format(port=self.port) for part in command]
-        with self.out.open("w") as out, self.err.open("w") as err:
+        target = os.fdopen(self.slow_pipe(), "w") if slow_pipe else self.out.open("w")
+        with target as out, self.err.open("w") as err:
             self.process = subprocess.Popen(
                 [sys.executable, *arguments],
                 cwd=folder,
@@ -667,6 +729,20 @@ class Server:
                 stderr=err,
                 start_new_session=True,
             )
+
+    def slow_pipe(self) -> int:
+        """A pipe as Docker has it, with a reader that keeps it full."""
+        reader, writer = os.pipe()
+
+        def copy() -> None:
+            with self.out.open("wb", buffering=0) as out, os.fdopen(reader, "rb", buffering=0) as pipe:
+                while part := pipe.read(3000):
+                    out.write(part)
+                    time.sleep(0.0002)
+
+        self.reader = threading.Thread(target=copy, daemon=True)
+        self.reader.start()
+        return writer
 
     def __enter__(self) -> "Server":
         try:
@@ -735,6 +811,18 @@ def test_uvicorn_output_is_json_without_secrets(tmp_path: Path, command: list[st
     (failure,) = (record for record in records if "stack" in record)
     assert failure["stack"].endswith("RuntimeError: ***")
     assert failure["request_id"] == answers[500]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can lock a pipe")
+def test_records_of_workers_are_not_mixed(tmp_path: Path) -> None:
+    with Server(tmp_path, [*CLI, "--workers", "4"], slow_pipe=True) as server:
+        threads = [threading.Thread(target=server.get, args=("/large",)) for _ in range(24)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    server.reader.join(20)
+    assert len(server.records("large")) == 24 * 20  # every line is JSON, none is lost
 
 
 def test_logs_after_a_reload(tmp_path: Path) -> None:
