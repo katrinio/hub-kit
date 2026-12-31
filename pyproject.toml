@@ -89,4 +89,6 @@ dev = [
     "fastapi>=0.115,<1",
     "httpx>=0.28,<1",
     "pyjwt[crypto]>=2.10,<3",
+    # Only to test the logs of a real server.
+    "uvicorn>=0.30,<1",
 ]

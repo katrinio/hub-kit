@@ -12,6 +12,7 @@
 | `hub_kit.auth.telegram` | `telegram` | Вход через Telegram: OpenID Connect с PKCE и проверкой ID token |
 | `hub_kit.auth.google` | `google` | Вход через Google: OAuth с PKCE, возвращает ID, имя и подтверждённую почту |
 | `hub_kit.admin` | `admin` | Админский API для cockpit: режим регистрации, приглашения, пользователи |
+| `hub_kit.logs` | не нужен | Логи в JSON с маскированием секретов и `request_id`: [стандарт и подключение](docs/logging.md) |
 
 ## Подключение
 
