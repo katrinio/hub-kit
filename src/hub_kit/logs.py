@@ -266,9 +266,10 @@ class _StdoutHandler(logging.StreamHandler[Any]):
             print(f"Log record from {record.name} lost: {type(sys.exception()).__name__}", file=sys.stderr)
 
 
-def _without_address(record: logging.LogRecord) -> bool:
-    """False for the records of uvicorn about a WebSocket connection: they hold its whole URL."""
-    return '"WebSocket %s"' not in str(record.msg)
+def _safe_server_record(record: logging.LogRecord) -> bool:
+    """False for the records of uvicorn that hold the URL or, at DEBUG, the headers of a WebSocket connection."""
+    # A filter and not the level of the logger: uvicorn.run(log_level=...) sets that one again.
+    return record.levelno >= logging.INFO and '"WebSocket %s"' not in str(record.msg)
 
 
 def setup(service: str, version: str) -> None:
@@ -294,9 +295,7 @@ def setup(service: str, version: str) -> None:
         logger.propagate = True
     # It writes whole URLs, with codes and tokens. RequestLog replaces it.
     logging.getLogger("uvicorn.access").disabled = True
-    logging.getLogger("uvicorn.error").addFilter(_without_address)  # a second time changes nothing
-    # At DEBUG the websockets library writes the headers of a connection to this logger.
-    logging.getLogger("uvicorn.error").setLevel(max(level, logging.INFO))
+    logging.getLogger("uvicorn.error").addFilter(_safe_server_record)  # a second time changes nothing
     # HTTP clients write every URL at INFO or DEBUG.
     for client in ("httpx", "httpcore", "urllib3"):
         logging.getLogger(client).setLevel(max(level, logging.WARNING))

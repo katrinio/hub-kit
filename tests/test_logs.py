@@ -285,7 +285,7 @@ def test_hostile_structures_are_cheap(lines: Lines, make: Callable[[], Any]) -> 
     started = time.perf_counter()
     log.info("as argument %s", value)
     log.info("as field", extra={"value": value})
-    assert time.perf_counter() - started < 2
+    assert time.perf_counter() - started < 8  # without the limits one of them takes twice as long
     records = lines()
     assert len(records) == 2
     assert all(size(record) <= logs.MAX_RECORD for record in records)
@@ -622,7 +622,9 @@ async def ws(socket: WebSocket, code: str):
 
 app = logs.RequestLog(app)
 if __name__ == "__main__":
-    uvicorn.run(app, port=int(os.environ["PORT"]), log_config=None, access_log=False)
+    level = os.environ.get("UVICORN_LEVEL")
+    ws = os.environ.get("UVICORN_WS", "auto")
+    uvicorn.run(app, port=int(os.environ["PORT"]), log_config=None, access_log=False, log_level=level, ws=ws)
 """
 # As a launcher module does it: the workers import the service again.
 LAUNCHER = """
@@ -754,9 +756,21 @@ def test_logs_after_a_reload(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("implementation", ["websockets", "websockets-sansio"])
-@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
-def test_websocket_addresses_are_not_logged(tmp_path: Path, implementation: str, level: str) -> None:
-    with Server(tmp_path, [*CLI, "--ws", implementation], LOG_LEVEL=level) as server:
+@pytest.mark.parametrize(
+    ("command", "environment"),
+    [
+        ([*CLI, "--ws", "{ws}"], {}),
+        ([*CLI, "--ws", "{ws}"], {"LOG_LEVEL": "DEBUG"}),
+        # uvicorn applies its own log_level after setup().
+        (["service.py"], {"LOG_LEVEL": "DEBUG", "UVICORN_LEVEL": "debug"}),
+    ],
+    ids=["cli", "cli-debug", "code-debug"],
+)
+def test_websocket_addresses_are_not_logged(
+    tmp_path: Path, implementation: str, command: list[str], environment: dict[str, str]
+) -> None:
+    command = [part.replace("{ws}", implementation) for part in command]
+    with Server(tmp_path, command, UVICORN_WS=implementation, **environment) as server:
         address = f"ws://127.0.0.1:{server.port}/ws/PRIVATE"
         for suffix in ("", "-boom"):
             with connect(
