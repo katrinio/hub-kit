@@ -1,6 +1,8 @@
 # ruff: noqa: RUF001 - Cyrillic texts are test data
 import asyncio
 import contextlib
+import errno
+import inspect
 import io
 import json
 import logging
@@ -8,13 +10,15 @@ import os
 import re
 import signal
 import socket
+import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -28,9 +32,10 @@ from hub_kit import logs
 
 TOKEN = "s3cret-value-1"
 BOT_TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawx"
-LOGGERS = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore", "urllib3")
+LOGGERS = ("", "uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore", "urllib3", "aiosqlite")
 
 log = logging.getLogger("app.module")
+lock_pipe = pytest.mark.skipif(sys.platform != "linux", reason="only Linux can lock a pipe")
 
 
 @pytest.fixture(autouse=True)
@@ -51,10 +56,10 @@ class Lines:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.monkeypatch, self.stream = monkeypatch, io.StringIO()
 
-    def setup(self, version: str = "0.9.0") -> None:
+    def setup(self, version: str = "0.9.0", **options: Any) -> None:
         # Not capsys: pytest puts its own stdout and log handlers back between fixtures and the test.
         self.monkeypatch.setattr(sys, "stdout", self.stream)
-        logs.setup("roll", version)
+        logs.setup("roll", version, **options)
 
     def __call__(self) -> list[dict[str, Any]]:
         """The records since the last call, one JSON object per line."""
@@ -642,6 +647,634 @@ def test_other_scopes_pass_through(lines: Lines) -> None:
     assert lines() == []
 
 
+# Errors without their texts
+
+NAME = "Ada-Synth"  # personal data: no mask could find it
+
+
+@pytest.fixture
+def safe(lines: Lines) -> Lines:
+    lines.setup(error_text=logs.safe_error)
+    return lines
+
+
+def caught(error: BaseException, cause: BaseException | None = None, context: BaseException | None = None) -> Any:
+    """The error with a stack and with what led to it."""
+    try:
+        try:
+            if context:
+                raise context
+        except BaseException:
+            raise error from cause if cause else error.__cause__
+        raise error from cause
+    except BaseException as result:
+        if context:
+            result.__cause__, result.__suppress_context__ = None, False
+        return result
+
+
+class MappingError(Exception, Mapping[str, str]):
+    """Not only an exception: its items must not be shown instead."""
+
+    def __getitem__(self, key: str) -> str:
+        return key
+
+    def __iter__(self) -> Iterator[str]:
+        return iter([NAME])
+
+    def __len__(self) -> int:
+        return 1
+
+    __hash__ = Exception.__hash__
+
+
+def loop() -> BaseException:
+    first, second = ValueError(NAME), KeyError(NAME)
+    first.__cause__, second.__cause__ = second, first
+    return first
+
+
+def noted() -> BaseException:
+    error = ValueError(NAME)
+    error.add_note(NAME)
+    return error
+
+
+ERRORS: dict[str, Callable[[], BaseException]] = {
+    "plain": lambda: ValueError(NAME),
+    "note": noted,
+    "cause": lambda: caught(ValueError(NAME), cause=OSError(errno.EIO, NAME)),
+    "context": lambda: caught(ValueError(NAME), context=KeyError(NAME)),
+    "loop": loop,
+    "group": lambda: ExceptionGroup(NAME, [ValueError(NAME), ExceptionGroup(NAME, [caught(KeyError(NAME), loop())])]),
+    "syntax": lambda: SyntaxError(NAME, (NAME, 1, 1, NAME)),
+    "mapping": lambda: MappingError(NAME),
+    "exit": lambda: SystemExit(NAME),
+}
+PLACES: dict[str, Callable[[BaseException], object]] = {
+    "message": log.error,
+    "argument": lambda error: log.error("Failed: %s %r", error, error),
+    "named argument": lambda error: log.error("Failed: %(error)s", {"error": error}),
+    "wrong arguments": lambda error: log.error("Failed: %d", error),
+    "no place for it": lambda error: log.error("Failed", error),  # noqa: PLE1205
+    "structure": lambda error: log.error("Failed: %s %s", [error, (error, {error})], {error: {"a": [error]}}),
+    "message structure": lambda error: log.error({"a": [error]}),
+    "field": lambda error: log.error("Failed", extra={"error": error}),
+    "field structure": lambda error: log.error("Failed", extra={"data": {error: [(1, frozenset({error}))]}}),
+    "stack": lambda error: log.error("Failed", exc_info=error),
+    "uncaught": lambda error: sys.excepthook(type(error), error, error.__traceback__),
+    "thread": lambda error: threading.excepthook(
+        threading.ExceptHookArgs((type(error), error, error.__traceback__, None))
+    ),
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("kind", ERRORS)
+def test_texts_of_errors_are_replaced_everywhere(safe: Lines, kind: str, place: str) -> None:
+    safe.setup(error_text=logs.safe_error)  # without the handler of pytest
+    PLACES[place](ERRORS[kind]())
+    records = safe()
+    assert len(records) == (0 if (kind, place) == ("exit", "thread") else 1)
+    assert NAME not in json.dumps(records)
+    assert all(logs.HIDDEN in json.dumps(record) or place == "stack" for record in records)
+
+
+def test_stack_without_texts_has_the_order_of_python(safe: Lines) -> None:
+    log.error(
+        "Failed", exc_info=caught(ValueError(NAME), cause=caught(OSError(errno.EIO, NAME), context=KeyError(NAME)))
+    )
+    (record,) = safe()
+    assert record["error_type"] == "ValueError"
+    stack = record["stack"]
+    order = [
+        f"KeyError: {logs.HIDDEN}\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback",
+        "OSError: EIO: Input/output error\n\nThe above exception was the direct cause of the following exception:",
+        f"ValueError: {logs.HIDDEN}",
+    ]
+    assert [stack.index(part) for part in order] == sorted(stack.index(part) for part in order)
+    assert stack.count("Traceback (most recent call last):") == 3
+    assert "in caught" in stack
+
+
+def test_a_suppressed_context_is_not_shown(safe: Lines) -> None:
+    error = ValueError(NAME)
+    error.__context__, error.__suppress_context__ = KeyError(NAME), True
+    log.error("Failed", exc_info=error)
+    assert "KeyError" not in safe()[0]["stack"]
+
+
+def test_groups_show_their_errors(safe: Lines) -> None:
+    log.error("Failed", exc_info=ExceptionGroup(NAME, [OSError(errno.EIO, NAME), KeyError(NAME)]))
+    (record,) = safe()
+    assert record["stack"].count("In this group:") == 2
+    assert "EIO: Input/output error" in record["stack"]
+    assert "KeyError" in record["stack"]
+
+
+def long_chain() -> BaseException:
+    error: BaseException = ValueError(NAME)
+    for _ in range(5000):
+        following = ValueError(NAME)
+        following.__cause__, error = error, following
+    return error
+
+
+def deep_group() -> BaseException:
+    error: Exception = ValueError(NAME)
+    for _ in range(3000):  # deeper than Python can go
+        error = ExceptionGroup(NAME, [error])
+    return error
+
+
+@pytest.mark.parametrize(
+    "make", [long_chain, deep_group, lambda: ExceptionGroup(NAME, [ValueError(NAME) for _ in range(100_000)])]
+)
+def test_hostile_errors_are_cheap(safe: Lines, make: Callable[[], BaseException]) -> None:
+    error = make()
+    started = time.perf_counter()
+    log.error("Failed", exc_info=error)
+    assert time.perf_counter() - started < 5
+    (record,) = safe()
+    assert size(record) <= logs.MAX_RECORD
+    assert NAME not in json.dumps(record)
+
+
+def broken(error: BaseException) -> str:
+    raise RuntimeError(f"{NAME} {error}")
+
+
+def endless(error: BaseException) -> str:
+    return endless(error)
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("function", [broken, endless, lambda error: error, lambda error: None, lambda error: [error]])
+def test_a_failed_error_text_shows_nothing_and_loses_nothing(
+    lines: Lines, capsys: pytest.CaptureFixture[str], function: Any, place: str
+) -> None:
+    lines.setup(error_text=function)
+    PLACES[place](caught(ValueError(NAME), cause=KeyError(NAME)))
+    (record,) = lines()
+    assert NAME not in json.dumps(record)
+    assert "<message hidden: error_text failed>" in json.dumps(record)
+    assert NAME not in capsys.readouterr().err
+
+
+def test_only_the_last_errors_of_a_long_chain_are_shown(safe: Lines) -> None:
+    log.error("Failed", exc_info=long_chain())
+    (record,) = safe()
+    assert record["stack"].startswith("<more errors>\n")
+    assert record["stack"].count("ValueError") <= logs.MAX_ERRORS
+
+
+@pytest.mark.parametrize("rest", ["", "x" * 20_000])
+def test_error_text_is_masked_and_cut_too(lines: Lines, rest: str) -> None:
+    lines.setup(error_text=lambda error: f"{TOKEN} {BOT_TOKEN} password=ab {rest}")
+    log.error("Failed: %s", ValueError(), exc_info=ValueError())
+    log.error("Failed", extra={"error": ValueError(), "token": ValueError()})
+    records = lines()
+    assert records[1]["error"].startswith("*** *** password=***")
+    assert len(records[1]["error"]) < logs.MAX_TEXT + 10
+    assert records[1]["token"] == "***"
+    assert all(size(record) <= logs.MAX_RECORD for record in records)
+    for secret in (TOKEN, BOT_TOKEN, "password=ab"):
+        assert secret not in json.dumps(records)
+
+
+def test_other_values_do_not_change_with_error_text(safe: Lines) -> None:
+    log.info("%s %d", "text", 5, extra={"n": 1.5, "list": [1, None], "password": "ab"})
+    (record,) = safe()
+    assert (record["message"], record["n"], record["list"], record["password"]) == ("text 5", 1.5, [1, None], "***")
+
+
+def test_a_lost_task_does_not_show_its_error(safe: Lines) -> None:
+    async def fail() -> None:
+        raise ValueError(NAME)
+
+    async def main() -> None:
+        asyncio.get_running_loop().call_soon(lambda value: raise_error(ValueError(value)), NAME)
+        task = asyncio.create_task(fail(), name=NAME)
+        await asyncio.wait([task])
+
+    asyncio.run(main())
+    records = safe()
+    assert NAME not in json.dumps(records)
+    assert sorted(record["message"] for record in records) == [
+        "Exception in callback",
+        "Task exception was never retrieved",
+    ]
+    assert [record["error_type"] for record in records] == ["ValueError"] * 2
+
+
+@pytest.mark.parametrize(
+    ("message", "arguments", "expected"),
+    [
+        ("Executing %s took %.3f seconds", (NAME, 1.5), "Executing %s took %.3f seconds"),
+        (f"Task was destroyed but it is pending!\ntask: {NAME}", (), "Task was destroyed but it is pending!"),
+        (f"Exception in callback {NAME}(1)\nhandle: {NAME}", (), "Exception in callback"),
+        # No separator helps in these, so nothing of them is shown.
+        (f"Address {NAME} is already in use", (), logs.HIDDEN),
+        (f"Task exception was never retrieved {NAME}", (), logs.HIDDEN),
+        (f"{NAME} exception was never retrieved", (), logs.HIDDEN),
+        ("%r was closed by peer", (NAME,), logs.HIDDEN),
+        (ValueError(NAME), (), logs.HIDDEN),
+        (Broken(), (), logs.HIDDEN),
+    ],
+)
+def test_only_known_messages_of_asyncio_are_shown(
+    safe: Lines, message: object, arguments: tuple[object, ...], expected: str
+) -> None:
+    safe.setup(error_text=logs.safe_error)
+    logging.getLogger("asyncio").error(message, *arguments)
+    assert [record["message"] for record in safe()] == [expected]
+
+
+def test_interrupt_does_not_show_the_errors_before_it(safe: Lines, capsys: pytest.CaptureFixture[str]) -> None:
+    error = caught(KeyboardInterrupt(), context=ValueError(NAME))
+    sys.excepthook(KeyboardInterrupt, error, error.__traceback__)
+    assert capsys.readouterr().err == "KeyboardInterrupt\n"
+    assert safe() == []
+
+
+class DriverError(Exception):
+    def __init__(self, orig: object) -> None:
+        super().__init__(NAME)
+        self.orig = orig
+
+
+class SystemWithOrig(OSError):
+    orig = NAME  # not an exception, so not the error of a driver
+
+
+def query(sql: str, *values: object) -> sqlite3.Error:
+    with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER UNIQUE, name TEXT NOT NULL)")
+        connection.execute("INSERT INTO users VALUES (1, 'a')")
+        with pytest.raises(sqlite3.Error) as error:
+            connection.execute(sql, values).fetchall()
+    return error.value
+
+
+@pytest.mark.parametrize(
+    ("make", "expected"),
+    [
+        (lambda: ConnectionRefusedError(errno.ECONNREFUSED, NAME), "ECONNREFUSED: Connection refused"),
+        (lambda: FileNotFoundError(errno.ENOENT, NAME, NAME), "ENOENT: No such file or directory"),
+        (lambda: OSError(NAME), logs.HIDDEN),
+        (lambda: OSError(99999, NAME), logs.HIDDEN),
+        (lambda: OSError([NAME], NAME), logs.HIDDEN),
+        (lambda: socket.gaierror(8, NAME), "host name not found"),
+        (lambda: socket.herror(1, NAME), "host name not found"),
+        (lambda: ssl.SSLError(1, NAME), "TLS failed"),
+        (lambda: urllib.error.URLError(NAME), logs.HIDDEN),
+        (
+            lambda: query("INSERT INTO users VALUES (1, ?)", NAME),
+            "SQLITE_CONSTRAINT_UNIQUE",
+        ),
+        (
+            lambda: query("INSERT INTO users VALUES (2, NULL)"),
+            "SQLITE_CONSTRAINT_NOTNULL",
+        ),
+        (lambda: query("SELECT json_extract('{}', ?)", NAME), f"SQLITE_ERROR: {logs.HIDDEN}"),
+        (lambda: query(f"SELECT 1 '{NAME}' '{NAME}'"), "SQLITE_ERROR: syntax error"),
+        (lambda: query(f"SELECT [{NAME}] FROM users"), "SQLITE_ERROR: no such column"),
+        (lambda: sqlite3.IntegrityError("UNIQUE constraint failed: users.id"), logs.HIDDEN),
+        (lambda: DriverError(query(f"SELECT * FROM [{NAME}]")), "SQLITE_ERROR: no such table"),
+        (lambda: DriverError(NAME), logs.HIDDEN),
+        (lambda: SystemWithOrig(errno.EIO, NAME), "EIO: Input/output error"),
+        (lambda: ValueError(NAME), logs.HIDDEN),
+    ],
+)
+def test_safe_error_shows_facts_only(make: Callable[[], BaseException], expected: str) -> None:
+    assert logs.safe_error(make()) == expected
+
+
+PERSON = "Ada_Synth"  # as a name in the schema, it looks like any other
+
+
+@pytest.mark.parametrize(
+    ("schema", "sql", "expected"),
+    [
+        (
+            f"CREATE TABLE t (a, CONSTRAINT {PERSON} CHECK (a > 1))",
+            "INSERT INTO t VALUES (1)",
+            "SQLITE_CONSTRAINT_CHECK",
+        ),
+        (
+            f"CREATE TABLE t (a CHECK (a <> '{PERSON}'))",
+            f"INSERT INTO t VALUES ('{PERSON}')",
+            "SQLITE_CONSTRAINT_CHECK",
+        ),
+        (f"CREATE TABLE t ({PERSON} UNIQUE)", "INSERT INTO t VALUES (1), (1)", "SQLITE_CONSTRAINT_UNIQUE"),
+        (f"CREATE TABLE {PERSON} (a NOT NULL)", f"INSERT INTO {PERSON} VALUES (NULL)", "SQLITE_CONSTRAINT_NOTNULL"),
+        (
+            f"CREATE TABLE t (a); CREATE UNIQUE INDEX {PERSON} ON t (lower(a))",
+            "INSERT INTO t VALUES ('b'), ('B')",
+            "SQLITE_CONSTRAINT_UNIQUE",
+        ),
+        (
+            "CREATE TABLE t (a); CREATE TRIGGER r BEFORE INSERT ON t BEGIN "
+            f"SELECT RAISE(ABORT, 'UNIQUE constraint failed: {PERSON}'); END",
+            "INSERT INTO t VALUES (1)",
+            "SQLITE_CONSTRAINT_TRIGGER",
+        ),
+        ("", f"SELECT * FROM {PERSON}", "SQLITE_ERROR: no such table"),
+        ("CREATE TABLE t (a)", f"SELECT {PERSON} FROM t", "SQLITE_ERROR: no such column"),
+        ("CREATE TABLE t (a)", f"INSERT INTO t ({PERSON}) VALUES (1)", "SQLITE_ERROR: has no column named"),
+        (f"CREATE TABLE {PERSON} (a)", f"CREATE TABLE {PERSON} (a)", "SQLITE_ERROR: already exists"),
+        (f"CREATE TABLE t ({PERSON})", f"ALTER TABLE t ADD {PERSON}", "SQLITE_ERROR: duplicate column name"),
+        ("", f"SELECT {PERSON}(1)", f"SQLITE_ERROR: {logs.HIDDEN}"),
+        ("", f"DROP INDEX {PERSON}", "SQLITE_ERROR: no such index"),
+    ],
+)
+def test_names_in_a_schema_are_data_too(schema: str, sql: str, expected: str) -> None:
+    with contextlib.closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(schema)
+        with pytest.raises(sqlite3.Error, match=PERSON) as error:
+            connection.execute(sql)
+    text = logs.safe_error(error.value)
+    assert PERSON not in text
+    assert text.startswith(expected)
+
+
+@pytest.mark.parametrize("name", [PERSON, f"SQLITE_{PERSON}", "connect", None, [PERSON]])
+def test_the_code_of_sqlite_must_be_a_real_one(name: object) -> None:
+    error = sqlite3.OperationalError(PERSON)
+    error.sqlite_errorname = name  # type: ignore[assignment]
+    assert logs.safe_error(error) == logs.HIDDEN
+
+
+# Compatibility
+
+
+def test_the_arguments_of_1_4_still_work() -> None:
+    assert str(inspect.signature(logs.setup)).startswith("(service: str, version: str, *, ")
+    assert list(inspect.signature(logs.JsonFormatter).parameters) == ["service", "version", "masker"]
+
+
+def test_without_error_text_the_texts_of_errors_stay(lines: Lines) -> None:
+    error = caught(ValueError("sheet failed"), cause=OSError(errno.EIO, "disk"))
+    error.add_note("a note")
+    log.error("Failed: %s %r", error, error, exc_info=error, extra={"error": error, "list": [error]})
+    logging.getLogger("asyncio").error("lost\n%s", error)
+    first, second = lines()
+    assert first["message"] == "Failed: sheet failed ValueError('sheet failed')"
+    assert (first["error"], first["list"]) == ("sheet failed", ["sheet failed"])
+    assert first["stack"] == logging.Formatter().formatException((type(error), error, error.__traceback__))
+    assert second["message"] == "lost\nsheet failed"
+
+
+def test_the_last_setup_decides_about_the_texts(safe: Lines) -> None:
+    safe.setup()
+    log.error("%s", ValueError("shown"))
+    safe.setup(error_text=logs.safe_error)
+    log.error("%s", ValueError(NAME))
+    assert [record["message"] for record in safe()] == ["shown", logs.HIDDEN]
+
+
+# Another stream
+
+
+@pytest.mark.parametrize("name", ["httpx", "httpcore", "urllib3", "aiosqlite"])
+def test_libraries_that_write_values_are_quiet_at_debug(
+    monkeypatch: pytest.MonkeyPatch, lines: Lines, name: str
+) -> None:
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    lines.setup()
+    log.debug("shown")
+    logging.getLogger(name).info("PRIVATE")
+    logging.getLogger(name).warning("shown too")
+    assert [record["message"] for record in lines()] == ["shown", "shown too"]
+
+
+def test_another_stream(lines: Lines, capsys: pytest.CaptureFixture[str]) -> None:
+    other = io.StringIO()
+    lines.setup(stream=other)
+    log.info("there")
+    sys.excepthook(ValueError, ValueError(TOKEN), None)
+    assert lines() == []
+    first, second = map(json.loads, other.getvalue().splitlines())
+    assert (first["message"], second["stack"]) == ("there", "ValueError: ***")
+    other.close()
+    log.info("private %s", TOKEN)  # a closed stream
+    assert capsys.readouterr().err == "Log record from app.module lost: ValueError\n"
+
+
+WRITER = """
+import logging
+import sys
+import threading
+from hub_kit import logs
+
+stream = {"stdout": None, "stderr": sys.stderr}[sys.argv[1]]
+logs.setup("roll", "1", stream=stream, error_text=logs.safe_error)
+if stream:
+    print("result", flush=True)
+
+def fail():
+    raise ValueError("Ada-" + "Synth")
+
+for number in range(100):
+    logging.getLogger("roll").info("large", extra={"a": "x" * 7900, "b": "y" * 7900})
+thread = threading.Thread(target=fail)
+thread.start()
+thread.join()
+fail()
+"""
+
+
+@pytest.mark.parametrize("name", ["stdout", "stderr"])
+@pytest.mark.parametrize("processes", [1, pytest.param(4, marks=lock_pipe)])
+def test_processes_share_a_stream(name: str, processes: int) -> None:
+    reader, writer = os.pipe()
+    environment = {"PYTHONPATH": str(Path(logs.__file__).parents[1]), "PYTHONDONTWRITEBYTECODE": "1"}
+    other = "stderr" if name == "stdout" else "stdout"
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", WRITER, name],
+            env=environment,
+            **{name: writer, other: subprocess.PIPE},  # type: ignore[call-overload]
+        )
+        for _ in range(processes)
+    ]
+    os.close(writer)
+    with os.fdopen(reader, "rb", buffering=0) as pipe:
+        output = b""
+        while part := pipe.read(3000):  # slowly, so that the pipe stays full
+            output += part
+            time.sleep(0.0002)
+    rest = [child.communicate(timeout=20) for child in children]
+    assert [child.returncode for child in children] == [1] * processes
+    assert {text for pair in rest for text in pair if text is not None} == {b"" if name == "stdout" else b"result\n"}
+    records = [json.loads(line) for line in output.splitlines()]
+    assert [r["message"] for r in records].count("large") == 100 * processes
+    uncaught = [r for r in records if "stack" in r]
+    assert sorted(r["level"] for r in uncaught) == ["CRITICAL"] * processes + ["ERROR"] * processes
+    assert b"Ada-Synth" not in output
+
+
+# The ID of an update of a bot
+
+
+class Dispatcher:
+    """The part of aiogram that matters here: it writes about an update inside and after ``feed_update``."""
+
+    def __init__(self) -> None:
+        self.background: list[asyncio.Task[None]] = []
+
+    async def feed_update(self, number: int) -> None:
+        try:
+            log.info("handler", extra={"number": number})
+            self.background.append(asyncio.create_task(self.later(number)))
+            await asyncio.sleep(0.01)
+            if number % 2:
+                raise ValueError(NAME)
+        finally:
+            log.info("handled", extra={"number": number})
+
+    async def later(self, number: int) -> None:
+        await asyncio.sleep(0.03)
+        log.info("background", extra={"number": number})
+
+    async def process(self, number: int) -> None:
+        try:
+            await self.feed_update(number)
+        except Exception:
+            log.exception("failed", extra={"number": number})
+
+
+class ScopedDispatcher(Dispatcher):
+    async def feed_update(self, number: int) -> None:
+        with logs.request_scope(f"tg-{number}"):
+            await super().feed_update(number)
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_every_update_has_its_own_id(safe: Lines, parallel: bool) -> None:
+    async def main() -> None:
+        dispatcher = ScopedDispatcher()
+        if parallel:
+            await asyncio.gather(*(dispatcher.process(number) for number in range(10)))
+        else:
+            for number in range(10):
+                await dispatcher.process(number)
+                assert logs.request_id.get() is None
+                log.info("between")
+        await asyncio.gather(*dispatcher.background)
+        log.info("between")
+
+    asyncio.run(main())
+    records = safe()
+    about = [record for record in records if "number" in record]
+    assert len(about) == 10 * 3 + 5
+    assert all(record["request_id"] == f"tg-{record['number']}" for record in about)
+    assert not any("request_id" in record for record in records if record["message"] == "between")
+    assert NAME not in json.dumps(records)
+
+
+def test_scopes_can_be_nested_and_cancelled(lines: Lines) -> None:
+    async def main() -> None:
+        with logs.request_scope("outer"):
+            with logs.request_scope("inner"):
+                log.info("inner")
+            log.info("outer")
+            with pytest.raises(asyncio.CancelledError), logs.request_scope("cancelled"):
+                raise asyncio.CancelledError
+            with pytest.raises(Frozen), logs.request_scope("frozen"):
+                raise Frozen("x")
+            log.info("outer")
+        assert logs.request_id.get() is None
+
+    asyncio.run(main())
+    assert [(record["message"], record["request_id"]) for record in lines()] == [
+        ("inner", "inner"),
+        ("outer", "outer"),
+        ("outer", "outer"),
+    ]
+
+
+def leave(scope: logs.request_scope, error: Exception) -> None:
+    with contextlib.suppress(type(error)), scope:
+        raise error
+
+
+def test_an_error_keeps_the_id_of_the_scope_where_it_was_raised(lines: Lines) -> None:
+    error = ValueError("x")
+    with contextlib.suppress(ValueError), logs.request_scope("outer"):
+        try:
+            with logs.request_scope("middle"), logs.request_scope("inner"):
+                raise error
+        except ValueError:
+            log.exception("in outer")
+            log.info("something else")
+            raise
+    log.error("after", exc_info=error)
+    assert [(record["message"], record["request_id"]) for record in lines()] == [
+        ("in outer", "inner"),
+        ("something else", "outer"),
+        ("after", "inner"),
+    ]
+
+
+def test_an_error_of_a_task_keeps_its_scope(lines: Lines) -> None:
+    async def work() -> None:
+        with logs.request_scope("inner"):
+            raise ValueError("x")
+
+    async def main() -> None:
+        with logs.request_scope("outer"):
+            await asyncio.create_task(work())
+
+    with pytest.raises(ValueError, match="x") as error:
+        asyncio.run(main())
+    log.error("after", exc_info=error.value)
+    assert lines()[0]["request_id"] == "inner"
+
+
+def test_an_error_raised_again_gets_the_new_id(lines: Lines) -> None:
+    error = ValueError("one object for all")
+    leave(logs.request_scope("tg-1"), error)
+    leave(logs.request_scope("tg-2"), error)
+    log.error("after", exc_info=error)
+    with logs.request_scope("tg-3"):
+        log.error("inside", exc_info=error)
+    assert [record["request_id"] for record in lines()] == ["tg-2", "tg-3"]
+
+
+def test_a_new_error_belongs_to_its_own_scope(lines: Lines) -> None:
+    error = KeyError("y")
+    with contextlib.suppress(KeyError), logs.request_scope("outer"):
+        try:
+            with logs.request_scope("inner"):
+                raise ValueError("x")
+        except ValueError as cause:
+            raise error from cause
+    log.error("after", exc_info=error)
+    assert lines()[0]["request_id"] == "outer"
+
+
+def test_an_id_set_by_hand_wins_as_in_1_4(lines: Lines) -> None:
+    error = ValueError("x")
+    leave(logs.request_scope("tg-1"), error)
+    token = logs.request_id.set("by hand")
+    log.error("inside", exc_info=error)
+    logs.request_id.reset(token)
+    assert lines()[0]["request_id"] == "by hand"
+
+
+def test_a_scope_works_once(lines: Lines) -> None:
+    scope = logs.request_scope("tg-1")
+    with scope:
+        with pytest.raises(RuntimeError, match="works once"), scope:
+            pytest.fail("entered again")
+        log.info("the ID is still there")
+    with pytest.raises(RuntimeError, match="works once"), scope:
+        pytest.fail("entered again")
+    assert logs.request_id.get() is None
+    assert lines()[0]["request_id"] == "tg-1"
+
+
 # The real output of Uvicorn
 
 SERVICE = """
@@ -813,7 +1446,7 @@ def test_uvicorn_output_is_json_without_secrets(tmp_path: Path, command: list[st
     assert failure["request_id"] == answers[500]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can lock a pipe")
+@lock_pipe
 def test_records_of_workers_are_not_mixed(tmp_path: Path) -> None:
     with Server(tmp_path, [*CLI, "--workers", "4"], slow_pipe=True) as server:
         threads = [threading.Thread(target=server.get, args=("/large",)) for _ in range(24)]

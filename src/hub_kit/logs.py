@@ -1,25 +1,31 @@
-"""Structured JSON logs on stdout: one record is one line. The format and its limits are in docs/logging.md.
+"""Structured JSON logs: one record is one line. The format and its limits are in docs/logging.md.
 
 Standard library only, so it needs no extra. Call ``setup`` once in the entry point of a service, then use
 ``logging`` as usual. ``RequestLog`` wraps an ASGI application and gives every HTTP request its ID.
 """
 
 import contextlib
+import errno
 import fcntl
+import functools
 import json
 import logging
 import math
 import os
 import re
+import socket
+import sqlite3
+import ssl
 import sys
 import threading
 import time
+import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import TracebackType
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import quote, unquote, urlsplit
 
 log = logging.getLogger(__name__)
@@ -29,11 +35,13 @@ request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 MASK = "***"
+HIDDEN = "<message hidden>"  # instead of the text of an error
 # Docker splits longer lines into several records.
 MAX_RECORD = 16 * 1024  # bytes, with the newline
 MAX_TEXT = 8000  # characters
 MAX_MASKED = 500_000  # characters; masking a longer text would stop the service for too long
 MAX_DEPTH = 6
+MAX_ERRORS = 100  # in the stack of one record, with ``error_text``
 MAX_ITEMS = 1000  # in all structures of one record; 100 characters of a text count as one more
 
 _RESERVED = {
@@ -51,6 +59,14 @@ _RESERVED = {
 # color_message: uvicorn repeats its message there with terminal colors.
 _RECORD_FIELDS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "color_message"}
 _EXCEPTION_ID = "_hub_kit_request_id"
+_scope: ContextVar[object | None] = ContextVar("_scope", default=None)  # the key of the current request_scope
+
+
+def _mark(error: BaseException | None) -> tuple[str, object | None] | None:
+    """The ID of the scope where the error was raised, and the key of the scope around the last one it has left."""
+    mark = getattr(error, _EXCEPTION_ID, None)
+    return mark if isinstance(mark, tuple) and len(mark) == 2 else None
+
 
 _SECRET_VARIABLE = re.compile(r"TOKEN|SECRET|PASSWORD|KEY|DATABASE_URL")
 _SECRET_NAMES = r"passwords?|passwd|tokens?|secrets?|keys?|cookies?|authorization"
@@ -70,6 +86,66 @@ _PATTERNS = (
     # password=... and 'password': ... in the text of an object or an exception.
     (re.compile(rf"""(?i)((?<![a-z])(?:{_SECRET_NAMES})(?:=|["']\s*:\s*))(?!["']?\*\*\*){_VALUE}"""), rf"\1{MASK}"),
 )
+
+# Names of tables, columns and constraints may hold data too, and a trigger can raise any text. So a text of SQLite is
+# only looked at, and what is shown is one of the phrases in the groups.
+_SQLITE_ERROR = re.compile(
+    r"(no such table|no such column|no such index|duplicate column name): .*"
+    r"|table .* (has no column named) .*"
+    r"|(?:table|index|view|trigger) .* (already exists)"
+    r"|near .*: (syntax error)",
+    re.DOTALL,
+)
+# The first lines of asyncio that are the same every time. Others hold the repr of tasks, callbacks and addresses.
+_CALLBACK = "Exception in callback"
+_ASYNCIO = {
+    "Task exception was never retrieved",
+    "Future exception was never retrieved",
+    "_GatheringFuture exception was never retrieved",
+    "Task was destroyed but it is pending!",
+    "Executing %s took %.3f seconds",
+    "Unhandled exception in event loop",
+    "Unhandled error in exception handler",
+    "Exception in default exception handler",
+    "unhandled exception during asyncio.run() shutdown",
+    "Unhandled exception in client_connected_cb",
+    "Error on transport creation for incoming connection",
+    "socket.accept() out of system resource",
+    "socket.send() raised exception.",
+    "Fatal read error on socket transport",
+    "Fatal write error on socket transport",
+    "Fatal error: protocol.data_received() call failed.",
+    "Fatal error on SSL protocol",
+    "SSL handshake failed",
+    "SSL handshake failed on verifying the certificate",
+}
+
+
+def safe_error(error: BaseException) -> str:
+    """The facts about an error of the standard library that cannot hold data, otherwise ``HIDDEN``.
+
+    For ``setup(error_text=...)``, alone or at the end of a function with the errors of the project.
+    """
+    original = getattr(error, "orig", None)  # SQLAlchemy keeps the error of the driver here
+    if isinstance(original, BaseException):
+        error = original
+    if isinstance(error, sqlite3.Error):
+        name = getattr(error, "sqlite_errorname", None)
+        if not (isinstance(name, str) and name.startswith("SQLITE_") and hasattr(sqlite3, name)):
+            return HIDDEN
+        if name != "SQLITE_ERROR":  # such as SQLITE_BUSY or SQLITE_CONSTRAINT_UNIQUE
+            return name
+        known = _SQLITE_ERROR.fullmatch(str(error))
+        return f"{name}: {known[known.lastindex or 0] if known else HIDDEN}"
+    # These have numbers of their own.
+    if isinstance(error, socket.gaierror | socket.herror):
+        return "host name not found"
+    if isinstance(error, ssl.SSLError):
+        return "TLS failed"
+    if isinstance(error, OSError) and isinstance(error.errno, int) and error.errno in errno.errorcode:
+        # The text of the system for this number, not the one in the error.
+        return f"{errno.errorcode[error.errno]}: {os.strerror(error.errno)}"
+    return HIDDEN
 
 
 def _dump(value: object) -> bytes:
@@ -109,7 +185,8 @@ class _Budget:
 class _Masker:
     """Hides secrets. A safety net: what must not be in a log must not be passed to it."""
 
-    def __init__(self, environ: Mapping[str, str]) -> None:
+    def __init__(self, environ: Mapping[str, str], error_text: Callable[[BaseException], str] | None = None) -> None:
+        self.error_text = error_text
         secrets = {name: value for name, value in environ.items() if value and _SECRET_VARIABLE.search(name)}
         for name, value in environ.items():
             with contextlib.suppress(ValueError):  # not every value with :// is a URL
@@ -128,9 +205,20 @@ class _Masker:
                 parts.add(re.escape(form) if len(value) >= 8 else rf"(?<!\w){re.escape(form)}(?!\w)")
         self.secrets = re.compile("|".join(sorted(parts, key=len, reverse=True))) if parts else None
 
+    def replaces(self, value: object) -> bool:
+        return self.error_text is not None and isinstance(value, BaseException)
+
+    def _error(self, error: Any) -> str:
+        try:
+            text = self.error_text(error) if self.error_text else None
+        except Exception:
+            text = None
+        # Not str(text): a function that returns the error itself would show it.
+        return text if isinstance(text, str) else "<message hidden: error_text failed>"
+
     def text(self, value: object) -> str:
         try:
-            text = str(value)
+            text = self._error(value) if self.replaces(value) else str(value)
         except Exception:
             return f"<unprintable {type(value).__name__}>"
         # Nothing may be cut before masking: a part of a secret would not be recognized.
@@ -154,6 +242,8 @@ class _Masker:
         """The value as JSON can hold it, without secrets."""
         if value is None or isinstance(value, bool):
             return value
+        if self.replaces(value):  # first, as an exception may also be a dict
+            return self.text(value)
         if isinstance(value, Mapping | list | tuple | set | frozenset):
             if depth >= MAX_DEPTH:  # also stops a structure that contains itself
                 return "<too deep>"
@@ -202,12 +292,19 @@ class JsonFormatter(logging.Formatter):
             "message": self._message(record, budget),
         }
         kind, error, trace = record.exc_info or (None, None, None)
-        if current := request_id.get() or getattr(error, _EXCEPTION_ID, None):
+        current, mark = request_id.get(), _mark(error)
+        # An error that has just left an inner scope belongs to that one.
+        if mark and (not current or (mark[1] is not None and mark[1] is _scope.get())):
+            current = mark[0]
+        if current:
             entry["request_id"] = current
         stack = []
         if kind and error:
             entry["error_type"] = kind.__name__
-            stack.append(self.formatException((kind, error, trace)))
+            if self.masker.replaces(error):
+                stack.append(self._errors(error, trace, set()))
+            else:
+                stack.append(self.formatException((kind, error, trace)))
         if record.stack_info:
             stack.append(record.stack_info)
         if stack:
@@ -218,6 +315,33 @@ class JsonFormatter(logging.Formatter):
                 key = f"extra_{name}" if name in _RESERVED else self.masker.text(name)
                 extra[key] = self.masker.field(name, value, budget)
         return self._limited(entry, extra, cut=budget.left < 0).decode()
+
+    def _errors(self, error: BaseException | None, trace: TracebackType | None, seen: set[int]) -> str:
+        """The stack with all causes and groups, in the order of Python, but with ``error_text`` as the messages."""
+        parts: list[str] = []
+        link = ""
+        while error is not None and id(error) not in seen:
+            if len(seen) >= MAX_ERRORS:
+                parts.append(f"<more errors>{link}")
+                break
+            seen.add(id(error))
+            kind = type(error)
+            name = kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
+            head = "Traceback (most recent call last):\n" if trace else ""
+            part = f"{head}{''.join(traceback.format_tb(trace))}{name}: {self.masker.text(error)}"
+            for inner in error.exceptions if isinstance(error, BaseExceptionGroup) else ():
+                part += f"\n\nIn this group:\n\n{self._errors(inner, inner.__traceback__, seen)}"
+                if len(seen) >= MAX_ERRORS:
+                    break
+            parts.append(part + link)
+            if error.__cause__ is not None:
+                link = "\n\nThe above exception was the direct cause of the following exception:\n\n"
+                error = error.__cause__
+            else:
+                link = "\n\nDuring handling of the above exception, another exception occurred:\n\n"
+                error = None if error.__suppress_context__ else error.__context__
+            trace = error.__traceback__ if error else None
+        return "".join(reversed(parts))
 
     @staticmethod
     def _limited(entry: dict[str, Any], extra: dict[str, Any], cut: bool) -> bytes:
@@ -244,8 +368,13 @@ class JsonFormatter(logging.Formatter):
         def safe(value: object) -> object:
             # Numbers and other objects stay as they are for %d and %.1f.
             structure = isinstance(value, Mapping | list | tuple | set | frozenset)
-            return self.masker.value(value, budget) if structure else value
+            return self.masker.value(value, budget) if structure or self.masker.replaces(value) else value
 
+        if self.masker.error_text and record.name == "asyncio":
+            first = record.msg.split("\n", 1)[0] if isinstance(record.msg, str) else ""
+            if first.startswith(f"{_CALLBACK} "):
+                return _CALLBACK
+            return first if first in _ASYNCIO else HIDDEN
         message, args = safe(record.msg), record.args
         if not args:
             return self.masker.text(message)
@@ -257,7 +386,7 @@ class JsonFormatter(logging.Formatter):
             return self.masker.text(f"{self.masker.text(message)} {self.masker.value(args, budget)}")
 
 
-class _StdoutHandler(logging.StreamHandler[Any]):
+class _LineHandler(logging.StreamHandler[Any]):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             line = self.format(record) + self.terminator
@@ -292,17 +421,26 @@ def _safe_server_record(record: logging.LogRecord) -> bool:
     return record.levelno >= logging.INFO and '"WebSocket %s"' not in str(record.msg)
 
 
-def setup(service: str, version: str) -> None:
+def setup(
+    service: str,
+    version: str,
+    *,
+    error_text: Callable[[BaseException], str] | None = None,
+    stream: TextIO | None = None,
+) -> None:
     """Send all logs of the process to stdout as JSON. Safe to call again: the last call wins.
 
     ``service`` is the value of the ``com.katrin.logs.app`` label. The level is ``LOG_LEVEL``, INFO by default.
     Secrets are read from the environment here, so call it after the environment is complete.
+
+    ``error_text`` makes the text for every exception, instead of ``str(error)``: that one may quote personal data.
+    ``safe_error`` is a ready one. ``stream`` replaces stdout, for commands whose stdout is their result.
     """
     name = os.environ.get("LOG_LEVEL", "").strip().upper() or "INFO"
     valid = name in LEVELS
     level = logging.getLevelNamesMapping()[name] if valid else logging.INFO
-    masker = _Masker(os.environ)
-    handler = _StdoutHandler(sys.stdout)
+    masker = _Masker(os.environ, error_text)
+    handler = _LineHandler(sys.stdout if stream is None else stream)
     handler.setFormatter(JsonFormatter(service, version or "unknown", masker))
     # force: another handler on the root would write the same records unmasked.
     logging.basicConfig(level=level, handlers=[handler], force=True)
@@ -315,11 +453,11 @@ def setup(service: str, version: str) -> None:
     # It writes whole URLs, with codes and tokens. RequestLog replaces it.
     logging.getLogger("uvicorn.access").disabled = True
     logging.getLogger("uvicorn.error").addFilter(_safe_server_record)  # a second time changes nothing
-    # HTTP clients write every URL at INFO or DEBUG.
-    for client in ("httpx", "httpcore", "urllib3"):
+    # HTTP clients write every URL at INFO or DEBUG, aiosqlite every query with its values at DEBUG.
+    for client in ("httpx", "httpcore", "urllib3", "aiosqlite"):
         logging.getLogger(client).setLevel(max(level, logging.WARNING))
 
-    sys.excepthook = _uncaught
+    sys.excepthook = _uncaught if error_text is None else functools.partial(_uncaught, texts=False)
     threading.excepthook = _uncaught_in_thread
     if not valid:  # without the value: it may be a secret put into the wrong variable
         log.warning("LOG_LEVEL is not valid, INFO is used", extra={"allowed": LEVELS})
@@ -327,9 +465,13 @@ def setup(service: str, version: str) -> None:
         log.warning("Secrets are too short to be masked in texts", extra={"variables": masker.too_short})
 
 
-def _uncaught(kind: type[BaseException], error: BaseException, trace: TracebackType | None) -> None:
+def _uncaught(kind: type[BaseException], error: BaseException, trace: TracebackType | None, texts: bool = True) -> None:
     if issubclass(kind, KeyboardInterrupt):
-        sys.__excepthook__(kind, error, trace)
+        # Python prints it itself. The errors that were being handled have texts too, so without them.
+        if texts:
+            sys.__excepthook__(kind, error, trace)
+        else:
+            sys.__excepthook__(KeyboardInterrupt, KeyboardInterrupt(), None)
     else:
         log.critical("Uncaught exception", exc_info=(kind, error, trace))
 
@@ -337,6 +479,34 @@ def _uncaught(kind: type[BaseException], error: BaseException, trace: TracebackT
 def _uncaught_in_thread(args: threading.ExceptHookArgs) -> None:
     if args.exc_value and not issubclass(args.exc_type, SystemExit):
         log.error("Uncaught exception in a thread", exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+
+class request_scope:
+    """``with request_scope("tg-1"):`` one ID for all records inside, also of the tasks started there.
+
+    An exception that leaves it keeps the ID for records that are written about it later. In nested scopes it keeps the
+    ID of the innermost one, where it was raised. Works for one ``with``: a second one raises ``RuntimeError``.
+    """
+
+    def __init__(self, current: str) -> None:
+        self._current = current
+        self._key: object | None = None
+
+    def __enter__(self) -> None:
+        if self._key is not None:
+            raise RuntimeError("A request_scope works once, make a new one for every with")
+        self._key, self._parent = object(), _scope.get()
+        self._tokens = _scope.set(self._key), request_id.set(self._current)
+
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None, trace: object) -> None:
+        if isinstance(error, Exception):
+            with contextlib.suppress(Exception):  # an exception may forbid new attributes
+                mark = _mark(error)
+                # Only from a scope inside this one: the same exception may have been raised before, for another ID.
+                origin = mark[0] if mark and mark[1] is self._key else self._current
+                setattr(error, _EXCEPTION_ID, (origin, self._parent))
+        _scope.reset(self._tokens[0])
+        request_id.reset(self._tokens[1])
 
 
 Scope = MutableMapping[str, Any]
@@ -371,20 +541,14 @@ class RequestLog:
                 message = {**message, "headers": headers}
             await send(message)
 
-        token = request_id.set(current)
-        try:
-            await self.app(scope, receive, reply)
-        except Exception as error:
-            status = status or 500
-            # The server logs the exception after the context is cleared; the formatter finds the ID here.
-            with contextlib.suppress(Exception):  # an exception may forbid new attributes
-                setattr(error, _EXCEPTION_ID, current)
-            raise
-        finally:
+        with request_scope(current):  # the server logs an exception after it, and finds the ID in the exception
             try:
-                self._finished(scope, status, started)
+                await self.app(scope, receive, reply)
+            except Exception:
+                status = status or 500
+                raise
             finally:
-                request_id.reset(token)
+                self._finished(scope, status, started)
 
     @staticmethod
     def _finished(scope: Scope, status: int | None, started: float) -> None:
