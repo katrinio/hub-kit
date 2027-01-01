@@ -1377,7 +1377,7 @@ class Server:
         self.reader.start()
         return writer
 
-    def __enter__(self) -> "Server":
+    def __enter__(self) -> Server:
         try:
             self.wait_for(lambda: self.records("Application startup complete."))
         except BaseException:

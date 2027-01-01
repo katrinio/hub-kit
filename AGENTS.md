@@ -8,7 +8,7 @@ Keep the library free of application logic: users, sessions, invitations, and fr
 
 ## Setup and Development
 
-Use Python 3.14 and Poetry for development. The package supports Python 3.12+ (roll runs on 3.12), so do not use syntax or APIs newer than 3.12; CI tests both 3.12 and 3.14. Install project and development dependencies with:
+Use Python 3.15 and Poetry for development. 3.15 is the only supported version: CI tests nothing older, and code needs no workarounds for it. Applications that have not moved yet stay on the last `1.x` release. Install project and development dependencies with:
 
 ```bash
 poetry install

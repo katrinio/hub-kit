@@ -5,18 +5,10 @@ on:
     branches: [main]
   pull_request:
 
-# The oldest supported version (roll runs on 3.12) and the newest.
 jobs:
-  quality-3-12:
-    name: 🧪 Python 3.12
+  quality:
+    name: 🧪 Python 3.15
     uses: katrinio/shared-utils/.github/workflows/python-quality.yml@v1.3.1
     with:
-      python-version: "3.12"
-      tests: true
-
-  quality-3-14:
-    name: 🧪 Python 3.14
-    uses: katrinio/shared-utils/.github/workflows/python-quality.yml@v1.3.1
-    with:
-      python-version: "3.14"
+      python-version: "3.15"
       tests: true

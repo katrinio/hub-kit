@@ -41,14 +41,14 @@ class Backend:
     """What a service does with its own database. Each function may be plain or async; plain ones run in a thread."""
 
     registration: Callable[[], str | Awaitable[str]]
-    set_registration: Callable[[Mode], None | Awaitable[None]]
+    set_registration: Callable[[Mode], Awaitable[None] | None]
     # A new one-time code and its expiry time.
     issue_invitation: Callable[[], tuple[str, str] | Awaitable[tuple[str, str]]]
     users: Callable[[], Iterable[User] | Awaitable[Iterable[User]]]
     # These take the ID from the URL and return the changed user, or None if there is no such user.
-    approve: Callable[[str], User | None | Awaitable[User | None]]
-    disable: Callable[[str], User | None | Awaitable[User | None]]
-    enable: Callable[[str], User | None | Awaitable[User | None]]
+    approve: Callable[[str], User | Awaitable[User | None] | None]
+    disable: Callable[[str], User | Awaitable[User | None] | None]
+    enable: Callable[[str], User | Awaitable[User | None] | None]
     # Whether the service collects analytics at all. Without it GET /settings does not mention analytics.
     analytics_enabled: Callable[[], bool | Awaitable[bool]] | None = None
 

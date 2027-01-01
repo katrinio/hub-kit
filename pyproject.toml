@@ -5,7 +5,7 @@ description = "Shared building blocks for The Hub applications."
 authors = [{ name = "Katrin Torsunova" }]
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 dependencies = []
 
 [project.optional-dependencies]
@@ -39,14 +39,14 @@ exclude_lines = [
 ]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.15"
 ignore_missing_imports = false
 warn_unused_ignores = true
 check_untyped_defs = true
 disallow_untyped_defs = true
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py315"
 line-length = 120
 
 [tool.ruff.lint]
@@ -71,7 +71,7 @@ ignore = [
     "B904", # raise() without implicit from
     "B905", # strict-less zip
     "RUF012", # mutable class attrs without ClassVar
-    "PLR2004", "PLR0913", "PLR0915", "PLR0911", "PLR0912", # pylint checks
+    "PLR2004", "PLR0913", "PLR0917", "PLR0915", "PLR0911", "PLR0912", # pylint checks
     "COM812", "ISC001", # Ruff format conflicts
 ]
 
@@ -80,8 +80,8 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 
 [dependency-groups]
 dev = [
-    "ruff>=0.15.22,<0.16.0",
-    "mypy==1.19.1",
+    "ruff>=0.17.8,<0.18.0",
+    "mypy==2.5.0",
     "pytest>=9.2.0,<10.0.0",
     "pytest-cov>=7.1.0,<8.0.0",
     "pre-commit>=4.7.0,<5.0.0",
