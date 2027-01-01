@@ -4,7 +4,7 @@
 
 `hub-kit` is a library of shared building blocks for The Hub applications (Postbox, roll, cockpit). Package code lives in `src/hub_kit/`, grouped by area (`auth/`, ...), one module per provider or concern. Tests are in `tests/`. Project metadata, dependencies, and tool configuration live in `pyproject.toml`. CI workflows in `.github/workflows/` call the reusable workflows from `katrinio/shared-utils`.
 
-Keep the library free of application logic: users, sessions, invitations, and framework routes belong to the apps. A module that needs third-party packages declares them as an optional extra in `[project.optional-dependencies]` and also adds them to the `dev` group so tests can import them. Ship `py.typed` so apps type-check against the package.
+Keep the library free of application logic: users, invitations, and framework routes belong to the apps. So do the sessions themselves: their table, transactions, cookies, and CSRF. `hub_kit.auth.sessions` holds only the shared rules (token, digest, time limits); do not add storage to it. A module that needs third-party packages declares them as an optional extra in `[project.optional-dependencies]` and also adds them to the `dev` group so tests can import them. Ship `py.typed` so apps type-check against the package.
 
 ## Setup and Development
 

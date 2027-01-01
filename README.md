@@ -11,6 +11,7 @@
 |---|---|---|
 | `hub_kit.auth.telegram` | `telegram` | Вход через Telegram: OpenID Connect с PKCE и проверкой ID token |
 | `hub_kit.auth.google` | `google` | Вход через Google: OAuth с PKCE, возвращает ID, имя и подтверждённую почту |
+| `hub_kit.auth.sessions` | не нужен | Правила серверных сессий: токен, его хеш и сроки. [Дизайн и требования к хранилищу](docs/design-sessions.md) |
 | `hub_kit.admin` | `admin` | Админский API для cockpit: режим регистрации, приглашения, пользователи |
 | `hub_kit.logs` | не нужен | Логи в JSON с маскированием секретов и `request_id`: [стандарт и подключение](docs/logging.md) |
 
@@ -79,6 +80,31 @@ sub, name, email = await google.async_identity(client_id, client_secret, redirec
 - `httpx.HTTPError`: Google недоступен или отклонил code;
 - `google.GoogleIdentityError`: в ответе нет нужных данных.
 
+## Сессии
+
+Модуль не хранит сессии и не знает о базе, cookie и фреймворке. Он отвечает за токен, его хеш и сроки:
+
+```python
+from datetime import timedelta
+from hub_kit.auth import sessions
+
+POLICY = sessions.Policy(idle=timedelta(days=14), absolute=timedelta(days=30))  # сроки задаёт приложение
+
+# вход: токен в cookie, в базу только хеш
+token = sessions.new_token()
+save(digest=sessions.digest(token), created_at=now, last_seen_at=now)
+
+# запрос
+row = find(sessions.digest(cookie))
+if row is None or POLICY.refusal(row.created_at, row.last_seen_at, now):
+    ...  # войти снова
+elif POLICY.stale(row.last_seen_at, now):
+    ...  # записать last_seen_at = now
+```
+
+Отзыв, блокировку пользователя и одновременные запросы обеспечивает хранилище приложения. Что оно обязано соблюдать,
+с готовым SQL и правилами для cookie: [docs/design-sessions.md](docs/design-sessions.md).
+
 ## Админский API
 
 Адреса и формат ответов: это договор с cockpit, он одинаковый у всех сервисов. Сервис передаёт свои
@@ -109,7 +135,7 @@ app.include_router(admin.create_router(token, backend, "https://app.example"))
 
 ## Что остаётся в приложениях
 
-Сессии, CSRF, пользователи и инвайты.
+Таблица сессий и её транзакции, cookie, CSRF, пользователи и инвайты.
 
 ## Разработка
 
