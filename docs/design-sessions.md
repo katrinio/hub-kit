@@ -70,16 +70,18 @@ CREATE INDEX sessions_user ON sessions(user_id);
    FOR SHARE  -- PostgreSQL only
    ```
 
+   Then, in the same transaction, it deletes the session this browser had before, by the digest of its cookie. **In this order only:** deleting first ends in a deadlock with blocking on PostgreSQL.
 2. **Blocking** updates the user first and deletes their sessions second, in one transaction.
 3. **A request** reads the session and the user, and checks `disabled_at` and `Policy.refusal`.
 4. **Writing `last_seen_at`** is an `UPDATE` in a short transaction of its own, never an upsert. If it fails, the request goes on.
 5. **Signing out** deletes by digest. Deleting nothing is not an error. The cookie goes only after the row: if the database fails, the user sees an error and can try again.
 6. **Deleting by `id`** always names the `user_id` too.
-7. **If the database fails** while a session is read, the answer is a server error: no access, but no sign-out either.
+7. **Cleanup** of expired sessions runs after a sign-in, in a transaction of its own. Its failure does not matter to the sign-in. On PostgreSQL it takes the rows with `FOR UPDATE SKIP LOCKED`.
+8. **If the database fails** while a session is read, the answer is a server error: no access, but no sign-out either.
 
 A request that passed the check before the session was revoked may still finish. The next one is refused.
 
-### Why `FOR SHARE`
+### Why `FOR SHARE`, and why insert first
 
 At the default level of PostgreSQL, a sign-in and a block can miss each other: the sign-in reads an active user, the block commits without seeing the new row, and the sign-in commits after it. The session works again once the user is unblocked. The foreign key does not help: its lock does not conflict with an update of `disabled_at`.
 
@@ -91,7 +93,14 @@ Measured with the async SQLAlchemy statements Postbox would use. Each round runs
 | With `FOR SHARE` | 0 of 60 | 0 of 60 |
 | `last_seen_at` against signing out | 0 of 60 | 0 of 60 |
 
-SQLite has one writer at a time, and SQLAlchemy leaves `FOR SHARE` out there. So a test on SQLite alone does not catch this error: Postbox needs it in CI on PostgreSQL. Roll uses SQLite only.
+One sign-in that replaces a session, against one block and two cleanups:
+
+| | SQLite | PostgreSQL 17 |
+|---|---|---|
+| Delete the old session, then insert | no errors | **a deadlock in 60 of 60 rounds** |
+| Insert, then delete the old session | no errors | no errors, no session left |
+
+SQLite has one writer at a time, and SQLAlchemy leaves `FOR SHARE` out there. So a test on SQLite alone catches neither error: Postbox needs it in CI on PostgreSQL. Roll uses SQLite only.
 
 ## Cookies
 
@@ -127,6 +136,8 @@ Through `hub_kit.logs`. No new PostHog events.
 
 `session_id` is the number of the row. Never pass the token, the digest or a cookie to a logger: `hub_kit.logs` cannot recognize a bare token.
 
+The SQLAlchemy engine of Postbox needs `hide_parameters=True`: otherwise the text of a database error holds the digest and the user ID. Postbox does not use `hub_kit.logs` yet. Its log output is the subject of other work in the infrastructure repository, and the sessions of Postbox wait for its result.
+
 ## Rollout
 
 Two releases were planned so that going back would keep the sessions. Now going back ends every session anyway, so the second release protects nothing. Each application gets one.
@@ -147,7 +158,7 @@ The new versions do not read them, but the old ones do. So:
 |---|---|---|
 | Roll, the deployment fails | `deploy.sh` restores the snapshot and the old version by itself | Everyone signs in again |
 | Roll, later | Replace `ROLL_SECRET`, stop, `scripts/backup.sh`, the SQL below, deploy the old version | The same; no data is lost |
-| Postbox | Replace `POSTBOX_JWT_SECRET_KEY`, stop, back up, `alembic downgrade` with the **new** image, deploy the old version | The same |
+| Postbox | Replace `POSTBOX_JWT_SECRET_KEY`, stop, back up, `alembic downgrade` with the **new** image, run the **Deploy** workflow with the old tag | The same |
 
 ```sql
 -- Roll, auth.db, version 3 to 2
@@ -157,18 +168,27 @@ PRAGMA user_version = 2;
 COMMIT;
 ```
 
-The old versions do not start on the new schema: Roll refuses a newer `auth.db`, and Alembic does not know the revision. That is why the schema goes back first.
+`git reset` and `scripts/deploy.sh`, as the documentation of Postbox describes going back, do not work: the script resets to `origin/main`.
+
+The old versions do not start on the new schema: Roll refuses a newer `auth.db`, and the deployment of Postbox stops at `alembic upgrade`, which does not know the revision. That is why the schema goes back first.
 
 ### Restoring a backup
 
 A backup holds sessions that were ended after it was made. They must not work again, so all sessions are deleted from the restored copy **before the service starts**.
 
 - **Roll:** `scripts/revoke-sessions.sh <auth.db>` deletes the rows and prints their number. A database without the table is left alone, and it can be run twice. `restore.sh` calls it before it starts the container, so the automatic rollback of `deploy.sh` is covered too.
-- **Postbox:** `python -m postbox.auth.sessions revoke-all`, in the container, after `alembic upgrade head` and before the start. It becomes a step of the restore instructions.
+- **Postbox:** `python -m postbox.auth.sessions revoke-all`, in the container, after `alembic upgrade head` and before the start. It becomes a step of `backup/restore.md` in the infrastructure repository.
 
 ### Backup before the migrations of Postbox
 
-The automatic deployment applies migrations without a backup. This comes first, as its own pull request: `deploy.yml` runs `scripts/backup_sqlite.sh` right before `alembic upgrade`, and a failed backup stops the deployment while the old container still serves. To check there: `sqlite3` on the server, the rights of the deploy user to the database, and that only the owner can read the copy.
+The automatic deployment applies migrations without a backup. This comes first, as its own pull request: `deploy.yml` runs `scripts/backup_sqlite.sh` right before `alembic upgrade`, and a failed backup stops the deployment while the old container still serves.
+
+The script needs two fixes first, both seen with bash 5 on a synthetic database:
+
+- It ends with an error as soon as it has an old copy to delete (`((DELETED_COUNT++))` under `set -e`). Every such deployment would stop.
+- Everyone on the server can read the copy (mode 644). It needs `umask 077`.
+
+The manual `scripts/deploy.sh` makes a backup but applies no migrations, so it would start the new code without the table, and `/api/ready` would not notice. It has to run them too. To check on the server: `sqlite3`, and the rights of the deploy user to the database.
 
 ## Tests
 
@@ -179,6 +199,7 @@ Synthetic users and temporary databases. Time is an argument. H: Hub Kit, R: Rol
 | Token, digest, limits to the second, impossible policy | See `tests/test_sessions.py` | H |
 | Sign-in | The cookie has its attributes; the database holds only the digest | R P |
 | Sign-in over a session, linking a provider | The earlier session of this browser is refused | R P |
+| Sign-in over a session during a block and a cleanup | No deadlock, no session is left | P on SQLite and PostgreSQL |
 | Sign-out, then the same token | Refused | R P |
 | Sign-out twice, or without a session | No error | R P |
 | Sign-out from another origin or without the CSRF token | Refused; the session stays | R P |
@@ -205,8 +226,8 @@ Synthetic users and temporary databases. Time is an argument. H: Hub Kit, R: Rol
 1. **hub-kit:** `auth.sessions`, this document. Merging releases a minor version; no service changes until it updates.
 2. **roll**, into `next`: version 3 of `auth.db`, sessions, cookies, `revoke-sessions.sh`, documentation.
 3. **roll:** an independent security review and a smoke test with synthetic data, then the release.
-4. **postbox:** the backup before migrations.
-5. **postbox**, after Roll has proved stable: the same as step 2, with PostgreSQL in CI for the two race tests.
+4. **postbox:** small separate fixes of account linking, and of the backup before migrations.
+5. **postbox**, after Roll has proved stable: the same as step 2, with PostgreSQL in CI for the race tests, and the restore step in the infrastructure repository.
 6. **roll, postbox:** delete the unused signing keys.
 
 Every merge that releases, every change of a secret and every deployment needs separate approval.
